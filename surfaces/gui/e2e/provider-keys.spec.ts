@@ -71,3 +71,85 @@ test("non-secret fields blur-save on a configured provider (ollama endpoint)", a
   await page.getByTestId("set-provider-ollama").click();
   await expect(page.getByTestId("set-field-base_url")).toHaveValue("http://127.0.0.1:9999");
 });
+
+test("OpenCode Go and Zen share key configuration", async ({ page }) => {
+  await openModels(page);
+  // Go should be visible and unconfigured
+  await expect(page.getByTestId("set-provider-opencode_go")).toBeVisible();
+  await expect(page.getByTestId("set-provider-opencode_go")).not.toContainText("✓");
+  // Zen should be visible and unconfigured
+  await expect(page.getByTestId("set-provider-opencode")).toBeVisible();
+  await expect(page.getByTestId("set-provider-opencode")).not.toContainText("✓");
+  // Configure Go with a key
+  await page.getByTestId("set-provider-opencode_go").click();
+  await page.getByTestId("set-field-api_key").fill("oc-test-key");
+  await page.getByTestId("set-test").click();
+  await expect(page.getByTestId("set-saved-pill")).toContainText("Tested & saved", { timeout: 5_000 });
+  // Go shows as connected
+  await expect(page.getByTestId("set-provider-opencode_go")).toContainText("✓ Connected", { timeout: 5_000 });
+  // Zen also shows as connected (shared canonical key)
+  await expect(page.getByTestId("set-provider-opencode")).toContainText("✓ Connected", { timeout: 5_000 });
+  // Remove Zen's key -> both unconfigured (Zen is canonical store)
+  await page.getByTestId("set-provider-opencode").click();
+  page.on("dialog", (d) => d.accept());
+  await page.getByTestId("set-remove-key").click();
+  await expect(page.getByTestId("set-provider-opencode_go")).not.toContainText("✓");
+  await expect(page.getByTestId("set-provider-opencode")).not.toContainText("✓");
+});
+
+test("removing Go key keeps Zen configured when both were set", async ({ page }) => {
+  await openModels(page);
+  // Configure Go
+  await page.getByTestId("set-provider-opencode_go").click();
+  await page.getByTestId("set-field-api_key").fill("oc-go-key");
+  await page.getByTestId("set-test").click();
+  await expect(page.getByTestId("set-saved-pill")).toContainText("Tested & saved", { timeout: 5_000 });
+  await expect(page.getByTestId("set-provider-opencode_go")).toContainText("✓ Connected", { timeout: 5_000 });
+  await expect(page.getByTestId("set-provider-opencode")).toContainText("✓ Connected", { timeout: 5_000 });
+  // Remove Go only — Zen should stay configured (canonical key lives at provider:opencode)
+  await page.getByTestId("set-provider-opencode_go").click();
+  page.on("dialog", (d) => d.accept());
+  await page.getByTestId("set-remove-key").click();
+  await expect(page.getByTestId("set-provider-opencode_go")).not.toContainText("✓");
+  // Zen remains configured
+  await expect(page.getByTestId("set-provider-opencode")).toContainText("✓ Connected");
+});
+
+test("OpenCode Go and Zen secret masking", async ({ page }) => {
+  await openModels(page);
+  // Configure Go
+  await page.getByTestId("set-provider-opencode_go").click();
+  await page.getByTestId("set-field-api_key").fill("oc-test-key");
+  await page.getByTestId("set-test").click();
+  await expect(page.getByTestId("set-saved-pill")).toContainText("Tested & saved", { timeout: 5_000 });
+  // Re-open Go form: key field should be masked (saved state, never plaintext)
+  await page.getByTestId("set-provider-opencode_go").click();
+  await expect(page.getByTestId("set-field-api_key")).toHaveValue("");
+  await expect(page.getByTestId("set-field-api_key")).toHaveAttribute("placeholder", "••••••••");
+  await expect(page.getByTestId("set-saved-pill")).toContainText("Tested & saved");
+  // Same for Zen: masked key
+  await page.getByTestId("set-back").click();
+  await page.getByTestId("set-provider-opencode").click();
+  await expect(page.getByTestId("set-field-api_key")).toHaveValue("");
+  await expect(page.getByTestId("set-field-api_key")).toHaveAttribute("placeholder", "••••••••");
+});
+
+test("OpenCode Go model suggestions appear in the picker", async ({ page }) => {
+  await openModels(page);
+  // Go suggests Grok, Kimi, GLM, DeepSeek, Qwen, MiniMax models — click to open the
+  // provider form where the "Included models" preview is rendered.
+  await page.getByTestId("set-provider-opencode_go").click();
+  const preview = page.getByTestId("model-preview");
+  for (const model of ["grok-4.5", "kimi-k3", "deepseek-v4-flash"]) {
+    await expect(preview).toContainText(model);
+  }
+});
+
+test("OpenCode Zen model suggestions appear in the picker", async ({ page }) => {
+  await openModels(page);
+  await page.getByTestId("set-provider-opencode").click();
+  const preview = page.getByTestId("model-preview");
+  for (const model of ["grok-4.5", "deepseek-v4-pro", "qwen3.7-max"]) {
+    await expect(preview).toContainText(model);
+  }
+});

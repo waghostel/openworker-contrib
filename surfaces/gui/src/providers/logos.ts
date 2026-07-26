@@ -19,6 +19,7 @@ import qwen from "./logos/qwen.svg";
 import minimax from "./logos/minimax.svg";
 import xai from "./logos/xai.svg";
 import meta from "./logos/meta.svg";
+import opencode from "./logos/opencode.svg";
 
 export const PROVIDER_LOGOS: Record<string, string> = {
   anthropic,
@@ -35,6 +36,8 @@ export const PROVIDER_LOGOS: Record<string, string> = {
   qwen,
   minimax,
   xai,
+  opencode_go: opencode,
+  opencode: opencode,
 };
 
 export const PROVIDER_ORDER = [
@@ -52,6 +55,8 @@ export const PROVIDER_ORDER = [
   "qwen",
   "minimax",
   "xai",
+  "opencode_go",
+  "opencode",
 ];
 
 export function providerRank(name: string): number {

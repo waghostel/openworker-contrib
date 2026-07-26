@@ -334,6 +334,10 @@ const PROVIDERS = [
   // ollama: keyless local provider — "configured" without proving anything runs; the
   // onboarding gallery shows "No key needed" and its form is endpoint + Detect (§39).
   { name: "ollama", title: "Ollama (local models)", needs_key: false, fields: [{ key: "base_url", label: "Endpoint", secret: false, required: false, help: "", placeholder: "http://127.0.0.1:11434", default: "http://127.0.0.1:11434" }], configured: true, values: {}, suggested_models: ["qwen3-coder:30b"], key_set_at: null, last_used_at: null },
+  // opencode_go: unconfigured, prefilled endpoint, shares key with Zen.
+  { name: "opencode_go", title: "OpenCode Go", needs_key: true, blurb: "Low-cost coding models via OpenCode's Go subscription — one key for both Go and Zen.", fields: [{ key: "api_key", label: "OpenCode API key", secret: true, required: true, help: "Your OpenCode API key from https://opencode.ai/auth — shared with OpenCode Zen below.", placeholder: "oc_…" }, { key: "base_url", label: "Endpoint", secret: false, required: false, help: "Prefilled with the OpenCode Go endpoint.", placeholder: "https://opencode.ai/zen/go/v1", default: "https://opencode.ai/zen/go/v1" }], configured: false, values: {}, suggested_models: ["grok-4.5", "kimi-k3", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "glm-5.2", "glm-5.1", "glm-5", "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro", "mimo-v2-omni", "deepseek-v4-pro", "deepseek-v4-flash", "hy3", "hy3-preview", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus", "minimax-m3", "minimax-m2.7", "minimax-m2.5"], key_set_at: null, last_used_at: null },
+  // opencode: unconfigured, prefilled endpoint, shares key with Go.
+  { name: "opencode", title: "OpenCode Zen", needs_key: true, blurb: "Curated, verified models via OpenCode Zen — one key for both Zen and Go.", fields: [{ key: "api_key", label: "OpenCode API key", secret: true, required: true, help: "Your OpenCode API key from https://opencode.ai/auth — shared with OpenCode Go above.", placeholder: "oc_…" }, { key: "base_url", label: "Endpoint", secret: false, required: false, help: "Prefilled with the OpenCode Zen endpoint.", placeholder: "https://opencode.ai/zen/v1", default: "https://opencode.ai/zen/v1" }], configured: false, values: {}, suggested_models: ["grok-4.5", "glm-5.2", "glm-5.1", "glm-5", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "deepseek-v4-pro", "deepseek-v4-flash", "minimax-m3", "minimax-m2.7", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus"], key_set_at: null, last_used_at: null },
 ];
 
 /** Install the API + WebSocket mocks on a page. Returns handles for assertions/seed data. */
@@ -1260,6 +1264,13 @@ export async function mockApi(page: import("@playwright/test").Page) {
       if (b.fields?.api_key) {
         prov.configured = true;
         prov.key_set_at = "2026-07-05";
+        // Backend parity: canonical key at provider:opencode. Saving either Go or Zen
+        // writes to the canonical key; both show as configured in the UI.
+        if (b.name === "opencode_go" || b.name === "opencode") {
+          const sibName = b.name === "opencode_go" ? "opencode" : "opencode_go";
+          const sib = providers.find((x) => x.name === sibName);
+          if (sib) { sib.configured = true; sib.key_set_at = "2026-07-05"; }
+        }
       }
       // Backend parity: non-secret fields merge into `values` (empty clears them).
       for (const [k, v] of Object.entries(b.fields || {})) {
@@ -1276,6 +1287,12 @@ export async function mockApi(page: import("@playwright/test").Page) {
       if (!prov) return json({ ok: false, error: `unknown provider: ${name}` });
       prov.configured = !prov.needs_key; // keyless (ollama) stays "configured"
       prov.key_set_at = null;
+      // Backend parity: Zen is the canonical key store. Removing Zen clears both;
+      // removing Go only clears Go (the canonical key remains for Zen).
+      if (name === "opencode") {
+        const sib = providers.find((x) => x.name === "opencode_go");
+        if (sib) { sib.configured = false; sib.key_set_at = null; }
+      }
       return json({ ok: true, provider: name });
     }
     if (p.endsWith("/v1/providers")) return json(providers);
