@@ -37,6 +37,13 @@ def capabilities_for(model: str) -> ModelCapabilities:
             tools=True, vision=True, pdf=True, parallel_tool_calls=True, streaming=True
         )
 
+    # OpenCode Go / Zen: conservative agentic defaults — tools + parallel tool calls +
+    # streaming verified. Vision and PDF unverified on this unified endpoint.
+    if provider in ("opencode_go", "opencode"):
+        return ModelCapabilities(
+            tools=True, vision=False, parallel_tool_calls=True, streaming=True
+        )
+
     # Modern OpenAI GPT models: tools + vision + parallel tool calls + streaming.
     if name.startswith(("gpt-5", "gpt-4")):
         return ModelCapabilities(

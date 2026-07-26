@@ -1397,9 +1397,12 @@ class SessionManager:
         for d in provider_descriptors():
             profile = self.secrets.get(f"provider:{d.name}") or {}
             if d.needs_key:
-                configured = bool(profile.get("api_key")) or bool(
-                    d.env_key and os.environ.get(d.env_key)
-                )
+                if d.name in ("opencode", "opencode_go"):
+                    configured = self._provider_configured(d.name)
+                else:
+                    configured = bool(profile.get("api_key")) or bool(
+                        d.env_key and os.environ.get(d.env_key)
+                    )
             else:
                 configured = True  # keyless (Ollama) — usable out of the box
             values = {
@@ -1416,7 +1419,12 @@ class SessionManager:
                     # Key hygiene for the Settings pane: when the key was saved (date, stamped
                     # by set_provider) and when the provider last served a completion (epoch,
                     # stamped by the router's on_use hook). Absent for env-only config.
-                    "key_set_at": profile.get("key_set_at"),
+                    "key_set_at": profile.get("key_set_at")
+                    if d.name not in ("opencode", "opencode_go")
+                    else (
+                        profile.get("key_set_at")
+                        or (self.secrets.get("provider:opencode") or {}).get("key_set_at")
+                    ),
                     "last_used_at": (self._prefs.get("provider_last_used") or {}).get(
                         d.name
                     ),
@@ -1466,14 +1474,16 @@ class SessionManager:
     def _note_provider_use(self, name: str) -> None:
         """Router on_use hook: remember when a provider last served a completion. Persisted
         THROTTLED (once per provider per minute) — this fires on every model call, from engine
-        threads, and prefs.json isn't a place for a write-per-token-of-work."""
+        threads, and prefs.json isn't a place for a write-per-token-of-work.
+        OpenCode Go and Zen share a single throttle entry since they share a key."""
         import time
 
+        key = "opencode" if name in ("opencode", "opencode_go") else name
         now = time.time()
         used = self._prefs.setdefault("provider_last_used", {})
-        if now - float(used.get(name) or 0) < 60:
+        if now - float(used.get(key) or 0) < 60:
             return
-        used[name] = now
+        used[key] = now
         try:
             self._save_prefs()
         except OSError:
@@ -1489,6 +1499,9 @@ class SessionManager:
         "qwen": ["qwen3-max", "qwen3-coder-plus", "qwen-plus"],
         "xai": ["grok-4.3", "grok-4"],
         "mistral": ["mistral-large-latest", "mistral-small-latest"],
+        # OpenCode Go / Zen: matrix entries are the full model list; no extras.
+        "opencode_go": [],
+        "opencode": [],
     }
 
     def _suggested_models(self, name: str) -> list[str]:
@@ -1525,7 +1538,13 @@ class SessionManager:
                 profile[f.key] = val
             elif not f.required:
                 profile.pop(f.key, None)
+        # OpenCode providers: accept env OPENCODE_API_KEY as satisfying the key requirement.
         missing = [f.label for f in d.fields if f.required and not profile.get(f.key)]
+        if missing and name in ("opencode", "opencode_go"):
+            env_key = os.environ.get(d.env_key, "").strip() if d.env_key else ""
+            key_label = next((f.label for f in d.fields if f.key == "api_key"), None)
+            if env_key and key_label and key_label in missing:
+                missing.remove(key_label)
         if missing:
             return {"ok": False, "error": "missing: " + ", ".join(missing)}
         # A (re)pasted key stamps its save date — Settings shows "key added <date>" so stale
@@ -1534,8 +1553,33 @@ class SessionManager:
             from datetime import date
 
             profile["key_set_at"] = date.today().isoformat()
+        # OpenCode Go: strip api_key/key_set_at before persisting — its profile stores
+        # only the endpoint; the shared key lives canonically at provider:opencode.
+        # Ensure at least the default endpoint is saved so the profile is non-empty.
+        if name == "opencode_go":
+            if "base_url" not in profile:
+                profile["base_url"] = next(
+                    (f.default for f in d.fields if f.key == "base_url"), ""
+                )
+            profile = {k: v for k, v in profile.items() if k not in ("api_key", "key_set_at")}
         self.secrets.put(f"provider:{name}", profile)
         self._refresh_provider(name)
+        # Canonical shared OPENCODE_API_KEY: write the key to provider:opencode
+        # and refresh both OpenCode clients so they pick up the updated key.
+        if name in ("opencode", "opencode_go"):
+            key_raw = fields.get("api_key") or "" if name == "opencode_go" else (profile.get("api_key") or "")
+            api_key = key_raw.strip() if isinstance(key_raw, str) else ""
+            if api_key:
+                canonical = dict(self.secrets.get("provider:opencode") or {})
+                canonical["api_key"] = api_key
+                if profile.get("key_set_at"):
+                    canonical["key_set_at"] = profile["key_set_at"]
+                elif api_key:
+                    from datetime import date
+                    canonical["key_set_at"] = date.today().isoformat()
+                self.secrets.put("provider:opencode", canonical)
+                self._refresh_provider("opencode")
+                self._refresh_provider("opencode_go")
         # Convenience: if the provider recommends a model and it's actually available, add it to
         # the curated list so it shows up in the composer right after configuring the provider.
         rec = d.recommended_model
@@ -1554,13 +1598,35 @@ class SessionManager:
     def remove_provider(self, name: str) -> dict[str, Any]:
         """Forget a provider's stored config (Settings ▸ Models "Remove key"). The whole
         `provider:<name>` profile goes — key, endpoint, key_set_at — so the provider reads
-        as never configured. Curated models stay; they just gray out until a new key."""
+        as never configured. Curated models stay; they just gray out until a new key.
+        For OpenCode providers, removes the sibling's stored key too (shared OPENCODE_API_KEY)."""
         d = get_descriptor(name)
         if d is None:
             return {"ok": False, "error": f"unknown provider: {name}"}
         self.secrets.delete(f"provider:{name}")
         self._refresh_provider(name)
+        if name == "opencode":
+            # Removing Zen (the canonical key store) — also remove Go since
+            # no canonical key remains to resolve from.
+            self.secrets.delete("provider:opencode_go")
+            self._refresh_provider("opencode_go")
+            self.secrets.delete("provider:opencode")
+            self._refresh_provider("opencode")
+        # Removing Go alone: keep the canonical key — Zen may still use it.
         return {"ok": True, "provider": name}
+
+    def _opencode_api_key(self, fields: Optional[dict[str, Any]] = None) -> Optional[str]:
+        """Resolve the shared OpenCode API key: explicit fields → env → canonical store.
+        Order is consistent across verify, build, and configured checks."""
+        if fields:
+            key = (fields.get("api_key") or "").strip()
+            if key:
+                return key
+        key = os.environ.get("OPENCODE_API_KEY", "").strip()
+        if key:
+            return key
+        canonical = self.secrets.get("provider:opencode") or {}
+        return (canonical.get("api_key") or "").strip() or None
 
     def verify_provider(
         self, name: str, fields: Optional[dict[str, Any]]
@@ -1568,16 +1634,17 @@ class SessionManager:
         """Test a provider's credentials with a live read-only call, WITHOUT persisting them, so
         onboarding can offer a "Test" button. Falls back to the stored/env key when the form left
         the key blank (e.g. testing an already-configured provider)."""
-        import os
-
         d = get_descriptor(name)
         if d is None:
             return {"ok": False, "error": f"unknown provider: {name}"}
         fields = fields or {}
         profile = self.secrets.get(f"provider:{name}") or {}
-        api_key = (fields.get("api_key") or profile.get("api_key") or "").strip()
-        if not api_key and d.env_key:
-            api_key = os.environ.get(d.env_key, "").strip()
+        if name in ("opencode", "opencode_go"):
+            api_key = self._opencode_api_key(fields) or ""
+        else:
+            api_key = (fields.get("api_key") or profile.get("api_key") or "").strip()
+            if not api_key and d.env_key:
+                api_key = os.environ.get(d.env_key, "").strip()
         base_url = (fields.get("base_url") or profile.get("base_url") or "").strip()
         if d.needs_key and not api_key:
             return {"ok": False, "error": "Enter an API key to test."}
@@ -1598,9 +1665,19 @@ class SessionManager:
         if not d.needs_key:
             return True  # keyless (Ollama)
         profile = self.secrets.get(f"provider:{name}") or {}
-        return bool(profile.get("api_key")) or bool(
-            d.env_key and os.environ.get(d.env_key)
-        )
+        if name == "opencode":
+            return bool(self._opencode_api_key(profile))
+        if name == "opencode_go":
+            # Go is configured only when its own profile exists (even if bare —
+            # meaning it was explicitly set up at least once) AND key is available.
+            if self.secrets.get(f"provider:{name}") is None:
+                return False
+            return bool(self._opencode_api_key(profile))
+        if bool(profile.get("api_key")):
+            return True
+        if d.env_key and os.environ.get(d.env_key):
+            return True
+        return False
 
     # -- settings / prefs (model API key, default model, onboarding) -------------
     def _prefs_path(self) -> Path:

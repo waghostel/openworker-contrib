@@ -22,6 +22,7 @@ from .anthropic_provider import AnthropicProvider
 from .base import ProviderClient
 from .gemini_provider import GeminiProvider
 from .openai_provider import OpenAIProvider
+from .opencode_contract import OPCODE_GO_ENDPOINT, OPCODE_ZEN_ENDPOINT
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 
@@ -193,6 +194,48 @@ def _compat(
     )
 
 
+def _resolve_opencode_key(profile: dict[str, Any], secrets: Any) -> Optional[str]:
+    """Resolve the shared OpenCode API key: own profile → env → canonical provider:opencode.
+    Both Go and Zen share OPENCODE_API_KEY stored canonically at provider:opencode."""
+    key = ((profile or {}).get("api_key") or "").strip()
+    if key:
+        return key
+    key = os.environ.get("OPENCODE_API_KEY", "").strip()
+    if key:
+        return key
+    # Resolve from the canonical key store (provider:opencode)
+    if secrets is not None:
+        canonical = secrets.get("provider:opencode") or {}
+        return (canonical.get("api_key") or "").strip()
+    return None
+
+
+def _build_opencode_go(profile: dict[str, Any], secrets: Any) -> ProviderClient:
+    from .openai_provider import OpenAIProvider
+
+    base_url = ((profile or {}).get("base_url") or "").strip() or OPCODE_GO_ENDPOINT
+    api_key = _resolve_opencode_key(profile, secrets)
+    if not api_key:
+        raise RuntimeError(
+            "No OpenCode API key configured. Set OPENCODE_API_KEY in the environment, "
+            "or add your key in Settings → Models."
+        )
+    return OpenAIProvider(api_key=api_key, base_url=base_url)
+
+
+def _build_opencode_zen(profile: dict[str, Any], secrets: Any) -> ProviderClient:
+    from .openai_provider import OpenAIProvider
+
+    base_url = ((profile or {}).get("base_url") or "").strip() or OPCODE_ZEN_ENDPOINT
+    api_key = _resolve_opencode_key(profile, secrets)
+    if not api_key:
+        raise RuntimeError(
+            "No OpenCode API key configured. Set OPENCODE_API_KEY in the environment, "
+            "or add your key in Settings → Models."
+        )
+    return OpenAIProvider(api_key=api_key, base_url=base_url)
+
+
 DESCRIPTORS: list[ProviderDescriptor] = [
     ProviderDescriptor(
         name="openai",
@@ -315,6 +358,62 @@ DESCRIPTORS: list[ProviderDescriptor] = [
         env_key="META_API_KEY",
         endpoint_help="Prefilled with the Meta Model API endpoint (public preview, US-only as of 2026-07).",
     ),
+    # OpenCode Go — low-cost subscription with curated open-source models via a shared
+    # OpenAI-compatible endpoint. Shares OPENCODE_API_KEY with OpenCode Zen below.
+    ProviderDescriptor(
+        name="opencode_go",
+        title="OpenCode Go",
+        needs_key=True,
+        fields=[
+            ProviderField(
+                "api_key",
+                "OpenCode API key",
+                secret=True,
+                placeholder="oc_…",
+                help="Your OpenCode API key from https://opencode.ai/auth — shared with OpenCode Zen below.",
+            ),
+            ProviderField(
+                "base_url",
+                "Endpoint",
+                required=False,
+                default=OPCODE_GO_ENDPOINT,
+                placeholder=OPCODE_GO_ENDPOINT,
+                help="Prefilled with the OpenCode Go endpoint. Edit only for a regional or proxy variant.",
+            ),
+        ],
+        build=_build_opencode_go,
+        recommended_model="kimi-k3",
+        env_key="OPENCODE_API_KEY",
+        blurb="Low-cost coding models via OpenCode's Go subscription — one key for both Go and Zen.",
+    ),
+    # OpenCode Zen — curated, verified models via a shared OpenAI-compatible endpoint.
+    # Shares OPENCODE_API_KEY with OpenCode Go above.
+    ProviderDescriptor(
+        name="opencode",
+        title="OpenCode Zen",
+        needs_key=True,
+        fields=[
+            ProviderField(
+                "api_key",
+                "OpenCode API key",
+                secret=True,
+                placeholder="oc_…",
+                help="Your OpenCode API key from https://opencode.ai/auth — shared with OpenCode Go above.",
+            ),
+            ProviderField(
+                "base_url",
+                "Endpoint",
+                required=False,
+                default=OPCODE_ZEN_ENDPOINT,
+                placeholder=OPCODE_ZEN_ENDPOINT,
+                help="Prefilled with the OpenCode Zen endpoint. Edit only for a regional or proxy variant.",
+            ),
+        ],
+        build=_build_opencode_zen,
+        recommended_model="grok-4.5",
+        env_key="OPENCODE_API_KEY",
+        blurb="Curated, verified models via OpenCode Zen — one key for both Zen and Go.",
+    ),
     # Resellers: many labs' models behind one key, using THEIR model namespaces (the curated
     # ids + display labels live in providers/matrix.py). TODO: add Groq and OpenRouter here
     # (+ their matrix rows) once the current provider surface is tested — deliberately
@@ -390,6 +489,8 @@ def detect_provider(api_key: str) -> Optional[str]:
         return "gemini"
     if key.startswith(("sk-", "sk_")):
         return "openai"
+    if key.startswith("oc_"):
+        return "opencode"
     return None
 
 

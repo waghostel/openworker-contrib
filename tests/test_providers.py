@@ -371,6 +371,100 @@ def test_compat_recommended_models_are_in_the_suggested_lists():
         assert d.recommended_model in SessionManager.COMPAT_MODELS[name], name
 
 
+# -- OpenCode Go / Zen provider tests ------------------------------------------------
+
+from coworker.providers.opencode_contract import OPCODE_GO_ENDPOINT, OPCODE_ZEN_ENDPOINT
+
+
+def test_opencode_descriptors_ship_prefilled_endpoints():
+    from coworker.providers.registry import get_descriptor
+
+    for name, endpoint in (("opencode_go", OPCODE_GO_ENDPOINT), ("opencode", OPCODE_ZEN_ENDPOINT)):
+        d = get_descriptor(name)
+        assert d is not None and d.needs_key, name
+        base = next(f for f in d.fields if f.key == "base_url")
+        assert base.default == endpoint
+        assert not base.required
+        assert d.env_key == "OPENCODE_API_KEY"
+        assert d.recommended_model
+
+
+def test_opencode_builder_defaults_and_override():
+    from coworker.providers.registry import build_provider_client
+
+    p = build_provider_client("opencode_go", {"api_key": "oc_test"}, None)
+    assert p._base_url == OPCODE_GO_ENDPOINT
+    assert p._api_key == "oc_test"
+
+    p2 = build_provider_client("opencode", {"api_key": "oc_test"}, None)
+    assert p2._base_url == OPCODE_ZEN_ENDPOINT
+    assert p2._api_key == "oc_test"
+
+    override = "https://proxy.example/v1"
+    p3 = build_provider_client("opencode_go", {"api_key": "oc_test", "base_url": override}, None)
+    assert p3._base_url == override
+
+
+def test_opencode_builder_env_key(monkeypatch):
+    from coworker.providers.registry import build_provider_client
+
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-env")
+    p = build_provider_client("opencode_go", {}, None)
+    assert p._api_key == "oc-env"
+    assert p._base_url == OPCODE_GO_ENDPOINT
+
+
+def test_opencode_builder_shared_key_across_siblings(monkeypatch):
+    """A key stored in one profile must be usable by the sibling builder."""
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.providers.registry import build_provider_client
+
+    class FakeSecrets:
+        def get(self, key, default=None):
+            if key == "provider:opencode":
+                return {"api_key": "oc-shared"}
+            return default
+
+    p = build_provider_client("opencode_go", {}, FakeSecrets())
+    assert p._api_key == "oc-shared"
+
+
+def test_opencode_models_route_and_get_tool_capabilities():
+    from coworker.providers.router import ProviderRouter
+
+    router = ProviderRouter.__new__(ProviderRouter)
+    go_models = (
+        "opencode_go:grok-4.5",
+        "opencode_go:kimi-k3",
+        "opencode_go:glm-5.2",
+        "opencode_go:deepseek-v4-flash",
+        "opencode_go:hy3",
+    )
+    zen_models = (
+        "opencode:grok-4.5",
+        "opencode:glm-5.2",
+        "opencode:deepseek-v4-pro",
+        "opencode:qwen3.7-max",
+        "opencode:minimax-m3",
+    )
+    for model in go_models + zen_models:
+        prefix = model.split(":", 1)[0]
+        assert router._provider_name(model) == prefix
+        assert ProviderRouter._bare(model) == model.split(":", 1)[1]
+        caps = capabilities_for(model)
+        assert caps.tools and caps.streaming and caps.parallel_tool_calls
+
+
+def test_opencode_descriptors_are_in_registry():
+    from coworker.providers.registry import get_descriptor, provider_descriptors
+
+    names = [d.name for d in provider_descriptors()]
+    assert "opencode_go" in names
+    assert "opencode" in names
+    assert get_descriptor("opencode_go") is not None
+    assert get_descriptor("opencode") is not None
+
+
 # -- curated model matrix (labels + capabilities by full routed id) -----------------
 
 
@@ -393,7 +487,8 @@ def test_matrix_labels_and_custom_model_fallback():
     assert labels["together:zai-org/GLM-5.2"] == "GLM-5.2 · via Together"
     assert labels["zai:glm-5.2"] == "GLM-5.2 · Z AI"
     # Deliberately small: agent-capable current models only (owner call, 2026-07-04).
-    assert len(MATRIX) < 40
+    # Updated 2026-07-25: +23 OpenCode Go + 15 OpenCode Zen entries.
+    assert len(MATRIX) < 90
     assert all(e.caps.tools for e in MATRIX.values())
     # A custom (unlisted) reseller model falls back to the conservative default — usable,
     # but at the user's own risk (no parallel tool calls assumed).
@@ -454,3 +549,24 @@ def test_complete_picks_up_reasoning_content():
     provider = OpenAIProvider(client=_FakeClient(SimpleNamespace(choices=[choice])))
     turn = provider.complete(model="deepseek-v4-pro", messages=[{"role": "user", "content": "x"}])
     assert turn.text == "Answer" and turn.reasoning == "deep thought"
+
+
+def test_opencode_catalog_completeness():
+    from coworker.providers.matrix import MATRIX
+    from coworker.providers.opencode_contract import GO_MODEL_TRANSPORT, ZEN_MODELS
+
+    go_bare = set(GO_MODEL_TRANSPORT.keys())
+    go_actual = {k.split(":", 1)[1] for k in MATRIX if k.startswith("opencode_go:")}
+    assert go_actual == go_bare, (
+        f"Go models mismatch. Missing in matrix: {go_bare - go_actual}. "
+        f"Extra in matrix: {go_actual - go_bare}"
+    )
+
+    zen_actual = {k.split(":", 1)[1] for k in MATRIX if k.startswith("opencode:")}
+    assert zen_actual == ZEN_MODELS, (
+        f"Zen models mismatch. Missing in matrix: {ZEN_MODELS - zen_actual}. "
+        f"Extra in matrix: {zen_actual - ZEN_MODELS}"
+    )
+    assert ZEN_MODELS.issubset(GO_MODEL_TRANSPORT.keys()), (
+        f"Zen models not in Go catalog: {ZEN_MODELS - GO_MODEL_TRANSPORT.keys()}"
+    )

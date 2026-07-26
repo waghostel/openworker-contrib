@@ -471,6 +471,173 @@ def test_first_configured_provider_wins_default(tmp_path, monkeypatch):
     assert mgr.model == "anthropic:claude-fable-5"
 
 
+# -- OpenCode Go / Zen ----------------------------------------------------------
+
+
+def test_opencode_provider_descriptors_exist():
+    from coworker.providers.registry import get_descriptor
+
+    for name in ("opencode_go", "opencode"):
+        d = get_descriptor(name)
+        assert d is not None
+        assert d.needs_key
+        assert d.env_key == "OPENCODE_API_KEY"
+        assert d.recommended_model
+
+
+def test_opencode_shared_key_sync(tmp_path, monkeypatch):
+    """Saving a key for opencode_go also configures opencode and vice versa."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is False
+    assert provs["opencode"]["configured"] is False
+
+    # Set a key for opencode_go → both configured.
+    mgr.set_provider("opencode_go", {"api_key": "oc-shared"})
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is True
+    assert provs["opencode"]["configured"] is True
+
+    # Removing the key from opencode → both unconfigured.
+    mgr.remove_provider("opencode")
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is False
+    assert provs["opencode"]["configured"] is False
+
+
+def test_opencode_go_profile_has_no_api_key(tmp_path, monkeypatch):
+    """Go's stored profile must never retain the shared key."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    mgr.set_provider("opencode_go", {"api_key": "oc-strip-test"})
+    go_profile = mgr.secrets.get("provider:opencode_go") or {}
+    assert "api_key" not in go_profile, "Go profile must not store api_key"
+    assert "key_set_at" not in go_profile, "Go profile must not store key_set_at"
+    # Canonical store has the key.
+    canonical = mgr.secrets.get("provider:opencode") or {}
+    assert canonical.get("api_key") == "oc-strip-test"
+
+
+def test_opencode_rekey_go_updates_canonical(tmp_path, monkeypatch):
+    """Re-keying opencode_go updates the canonical store and both stay configured."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    mgr.set_provider("opencode_go", {"api_key": "oc-first"})
+    mgr.set_provider("opencode_go", {"api_key": "oc-second"})
+    canonical = mgr.secrets.get("provider:opencode") or {}
+    assert canonical.get("api_key") == "oc-second"
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is True
+    assert provs["opencode"]["configured"] is True
+
+
+def test_opencode_rekey_zen_updates_canonical(tmp_path, monkeypatch):
+    """Re-keying opencode updates canonical and Zen stays configured."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    mgr.set_provider("opencode", {"api_key": "oc-zen-1"})
+    mgr.set_provider("opencode", {"api_key": "oc-zen-2"})
+    canonical = mgr.secrets.get("provider:opencode") or {}
+    assert canonical.get("api_key") == "oc-zen-2"
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode"]["configured"] is True
+
+
+def test_opencode_env_key_allows_endpoint_save(tmp_path, monkeypatch):
+    """When only OPENCODE_API_KEY is set in env, saving a base_url must succeed."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-env-key")
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    result = mgr.set_provider("opencode_go", {"base_url": "https://custom.go/v1"})
+    assert result["ok"] is True
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is True
+
+
+def test_opencode_remove_go_keeps_zen_configured(tmp_path, monkeypatch):
+    """Removing Go alone must keep the canonical key so Zen stays configured."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    # Go key → both configured.
+    mgr.set_provider("opencode_go", {"api_key": "oc-go-only"})
+    # Remove Go only.
+    mgr.remove_provider("opencode_go")
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is False
+    # Canonical key survives → Zen still configured.
+    assert provs["opencode"]["configured"] is True
+    canonical = mgr.secrets.get("provider:opencode") or {}
+    assert canonical.get("api_key") == "oc-go-only"
+
+
+def test_opencode_remove_zen_cleans_everything(tmp_path, monkeypatch):
+    """Removing Zen must clean up both Go profile and canonical key."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    mgr.set_provider("opencode_go", {"api_key": "oc-clean-test"})
+    mgr.remove_provider("opencode")
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is False
+    assert provs["opencode"]["configured"] is False
+    assert mgr.secrets.get("provider:opencode") is None
+    assert mgr.secrets.get("provider:opencode_go") is None
+
+
+def test_opencode_builders_produce_openai_provider():
+    from coworker.providers.openai_provider import OpenAIProvider
+    from coworker.providers.registry import build_provider_client
+
+    for name in ("opencode_go", "opencode"):
+        p = build_provider_client(name, {"api_key": "oc-test"}, None)
+        assert isinstance(p, OpenAIProvider)
+        assert p._api_key == "oc-test"
+
+
+def test_opencode_key_hygiene_stamps(tmp_path, monkeypatch):
+    """set_provider stamps key_set_at for both OpenCode providers."""
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    from datetime import date
+
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    mgr.set_provider("opencode_go", {"api_key": "oc-test"})
+    provs = {p["name"]: p for p in mgr.get_providers()}
+    assert provs["opencode_go"]["configured"] is True
+    assert provs["opencode_go"]["key_set_at"] == date.today().isoformat()
+    # Sibling also gets the stamp.
+    assert provs["opencode"]["key_set_at"] == date.today().isoformat()
+
+
+def test_opencode_detect_provider():
+    from coworker.providers.registry import detect_provider
+
+    assert detect_provider("oc_abc123") == "opencode"
+    assert detect_provider("oc_") == "opencode"
+    assert detect_provider("") is None
+
+
 def test_surface_visibility(tmp_path, monkeypatch):
     monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
     from coworker.server.manager import SessionManager

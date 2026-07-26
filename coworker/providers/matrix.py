@@ -112,6 +112,48 @@ MATRIX: dict[str, ModelEntry] = {
     "fireworks:accounts/fireworks/models/llama4-maverick-instruct-basic": ModelEntry(
         "Llama 4 Maverick · via Fireworks"
     ),
+    # -- OpenCode Go (low-cost subscription, OpenAI-compatible unified endpoint) --------
+    # All models verified against upstream GET /zen/go/v1/models (2026-07-25).
+    "opencode_go:grok-4.5": ModelEntry("Grok 4.5 · OpenCode Go"),
+    "opencode_go:kimi-k3": ModelEntry("Kimi K3 · OpenCode Go"),
+    "opencode_go:kimi-k2.7-code": ModelEntry("Kimi K2.7 Code · OpenCode Go"),
+    "opencode_go:kimi-k2.6": ModelEntry("Kimi K2.6 · OpenCode Go"),
+    "opencode_go:kimi-k2.5": ModelEntry("Kimi K2.5 · OpenCode Go"),
+    "opencode_go:glm-5.2": ModelEntry("GLM-5.2 · OpenCode Go"),
+    "opencode_go:glm-5.1": ModelEntry("GLM-5.1 · OpenCode Go"),
+    "opencode_go:glm-5": ModelEntry("GLM-5 · OpenCode Go"),
+    "opencode_go:mimo-v2.5-pro": ModelEntry("MiMo-V2.5-Pro · OpenCode Go"),
+    "opencode_go:mimo-v2.5": ModelEntry("MiMo-V2.5 · OpenCode Go"),
+    "opencode_go:mimo-v2-pro": ModelEntry("MiMo-V2-Pro · OpenCode Go"),
+    "opencode_go:mimo-v2-omni": ModelEntry("MiMo-V2-Omni · OpenCode Go"),
+    "opencode_go:deepseek-v4-pro": ModelEntry("DeepSeek V4 Pro · OpenCode Go"),
+    "opencode_go:deepseek-v4-flash": ModelEntry("DeepSeek V4 Flash · OpenCode Go"),
+    "opencode_go:hy3": ModelEntry("Hy3 · OpenCode Go"),
+    "opencode_go:hy3-preview": ModelEntry("Hy3 Preview · OpenCode Go"),
+    "opencode_go:qwen3.7-max": ModelEntry("Qwen3.7 Max · OpenCode Go"),
+    "opencode_go:qwen3.7-plus": ModelEntry("Qwen3.7 Plus · OpenCode Go"),
+    "opencode_go:qwen3.6-plus": ModelEntry("Qwen3.6 Plus · OpenCode Go"),
+    "opencode_go:qwen3.5-plus": ModelEntry("Qwen3.5 Plus · OpenCode Go"),
+    "opencode_go:minimax-m3": ModelEntry("MiniMax M3 · OpenCode Go"),
+    "opencode_go:minimax-m2.7": ModelEntry("MiniMax M2.7 · OpenCode Go"),
+    "opencode_go:minimax-m2.5": ModelEntry("MiniMax M2.5 · OpenCode Go"),
+    # -- OpenCode Zen (verified Go-overlap models only) --------------------------------
+    # All models verified present in BOTH /zen/go/v1/models and /zen/v1/models (2026-07-25).
+    "opencode:grok-4.5": ModelEntry("Grok 4.5 · OpenCode Zen"),
+    "opencode:glm-5.2": ModelEntry("GLM-5.2 · OpenCode Zen"),
+    "opencode:glm-5.1": ModelEntry("GLM-5.1 · OpenCode Zen"),
+    "opencode:glm-5": ModelEntry("GLM-5 · OpenCode Zen"),
+    "opencode:kimi-k2.7-code": ModelEntry("Kimi K2.7 Code · OpenCode Zen"),
+    "opencode:kimi-k2.6": ModelEntry("Kimi K2.6 · OpenCode Zen"),
+    "opencode:kimi-k2.5": ModelEntry("Kimi K2.5 · OpenCode Zen"),
+    "opencode:deepseek-v4-pro": ModelEntry("DeepSeek V4 Pro · OpenCode Zen"),
+    "opencode:deepseek-v4-flash": ModelEntry("DeepSeek V4 Flash · OpenCode Zen"),
+    "opencode:minimax-m3": ModelEntry("MiniMax M3 · OpenCode Zen"),
+    "opencode:minimax-m2.7": ModelEntry("MiniMax M2.7 · OpenCode Zen"),
+    "opencode:qwen3.7-max": ModelEntry("Qwen3.7 Max · OpenCode Zen"),
+    "opencode:qwen3.7-plus": ModelEntry("Qwen3.7 Plus · OpenCode Zen"),
+    "opencode:qwen3.6-plus": ModelEntry("Qwen3.6 Plus · OpenCode Zen"),
+    "opencode:qwen3.5-plus": ModelEntry("Qwen3.5 Plus · OpenCode Zen"),
 }
 
 
