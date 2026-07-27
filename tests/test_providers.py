@@ -553,7 +553,7 @@ def test_complete_picks_up_reasoning_content():
 
 def test_opencode_catalog_completeness():
     from coworker.providers.matrix import MATRIX
-    from coworker.providers.opencode_contract import GO_MODEL_TRANSPORT, ZEN_MODELS
+    from coworker.providers.opencode_contract import GO_MODEL_TRANSPORT, ZEN_MODELS, ZEN_FREE_MODELS
 
     go_bare = set(GO_MODEL_TRANSPORT.keys())
     go_actual = {k.split(":", 1)[1] for k in MATRIX if k.startswith("opencode_go:")}
@@ -562,11 +562,30 @@ def test_opencode_catalog_completeness():
         f"Extra in matrix: {go_actual - go_bare}"
     )
 
+    expected_zen = ZEN_MODELS | set(ZEN_FREE_MODELS.keys())
     zen_actual = {k.split(":", 1)[1] for k in MATRIX if k.startswith("opencode:")}
-    assert zen_actual == ZEN_MODELS, (
-        f"Zen models mismatch. Missing in matrix: {ZEN_MODELS - zen_actual}. "
-        f"Extra in matrix: {zen_actual - ZEN_MODELS}"
+    assert zen_actual == expected_zen, (
+        f"Zen models mismatch. Missing in matrix: {expected_zen - zen_actual}. "
+        f"Extra in matrix: {zen_actual - expected_zen}"
     )
     assert ZEN_MODELS.issubset(GO_MODEL_TRANSPORT.keys()), (
         f"Zen models not in Go catalog: {ZEN_MODELS - GO_MODEL_TRANSPORT.keys()}"
     )
+
+
+def test_opencode_models_for_provider_includes_free():
+    """Free models appear in models_for_provider('opencode') but NOT in
+    models_for_provider('opencode_go')."""
+    from coworker.providers.matrix import models_for_provider
+    from coworker.providers.opencode_contract import ZEN_FREE_MODELS
+
+    zen_bare = models_for_provider("opencode")
+    go_bare = models_for_provider("opencode_go")
+
+    for bare_id in ZEN_FREE_MODELS:
+        assert bare_id in zen_bare, (
+            f"Free model {bare_id} missing from models_for_provider('opencode')"
+        )
+        assert bare_id not in go_bare, (
+            f"Free model {bare_id} should NOT be in models_for_provider('opencode_go')"
+        )

@@ -64,6 +64,20 @@ ZEN_MODELS = {k for k in GO_MODEL_TRANSPORT if k in {
     "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus",
 }}
 
+# Zen Free models — Zen-ONLY, not available on Go. Time-limited availability (2026-07-25).
+# Free of charge, no Zen balance required.
+# Privacy caveat: big-pickle, north-mini-code-free, and nemotron-3-ultra-free may
+# retain prompts for model training during their free period per upstream docs.
+ZEN_FREE_MODELS: dict[str, str] = {model: TRANSPORT_OPENAI for model in [
+    "big-pickle",
+    "deepseek-v4-flash-free",
+    "mimo-v2.5-free",
+    "laguna-s-2.1-free",
+    "ling-3.0-flash-free",
+    "north-mini-code-free",
+    "nemotron-3-ultra-free",
+]}
+
 # -- capabilities (conservative) ------------------------------------------------
 # Tools: verified
 # Parallel tool calls: verified

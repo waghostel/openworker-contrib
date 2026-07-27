@@ -30,6 +30,7 @@ from coworker.providers.opencode_contract import (
     DETECT_PREFIX,
     GO_MODEL_TRANSPORT,
     ZEN_MODELS,
+    ZEN_FREE_MODELS,
 )
 from coworker.providers.registry import (
     build_provider_client,
@@ -166,12 +167,13 @@ def test_contract_zen_models_are_subset_of_go():
 
 
 def test_contract_no_zen_only_models_leak():
-    """Models that exist only in Zen (not Go) must NOT appear in the matrix."""
+    """Models in the Zen matrix must be either paid Go-overlap or documented free models."""
     from coworker.providers.matrix import MATRIX
     zen_matrix = {k for k in MATRIX if k.startswith("opencode:")}
     zen_bare = {k.split(":", 1)[1] for k in zen_matrix}
-    assert zen_bare.issubset(ZEN_MODELS), (
-        f"Zen-only models in matrix: {zen_bare - ZEN_MODELS}"
+    allowed = ZEN_MODELS | set(ZEN_FREE_MODELS.keys())
+    assert zen_bare.issubset(allowed), (
+        f"Zen-only models in matrix: {zen_bare - allowed}"
     )
 
 
@@ -186,7 +188,94 @@ def test_contract_all_go_models_transport_mapped():
 
 
 # ---------------------------------------------------------------------------
-# 4. Contract: builder key resolution across siblings
+# 4. Contract: Zen free model completeness and isolation
+# ---------------------------------------------------------------------------
+
+def test_contract_zen_free_models_complete():
+    """Every documented free model ID exists in ZEN_FREE_MODELS, and vice versa."""
+    documented_free_ids = frozenset({
+        "big-pickle",
+        "deepseek-v4-flash-free",
+        "mimo-v2.5-free",
+        "laguna-s-2.1-free",
+        "ling-3.0-flash-free",
+        "north-mini-code-free",
+        "nemotron-3-ultra-free",
+    })
+    assert set(ZEN_FREE_MODELS.keys()) == documented_free_ids, (
+        f"ZEN_FREE_MODELS mismatch. "
+        f"Missing: {documented_free_ids - ZEN_FREE_MODELS.keys()}. "
+        f"Extra: {set(ZEN_FREE_MODELS.keys()) - documented_free_ids}"
+    )
+
+
+def test_contract_zen_free_models_in_matrix():
+    """Every free model must appear in the Zen matrix under opencode: prefix."""
+    from coworker.providers.matrix import MATRIX
+    for bare_id in ZEN_FREE_MODELS:
+        full = f"opencode:{bare_id}"
+        assert full in MATRIX, f"Free model {full} missing from MATRIX"
+
+
+def test_contract_zen_free_models_not_in_go():
+    """Free models must NOT appear in GO_MODEL_TRANSPORT or opencode_go: matrix."""
+    from coworker.providers.matrix import models_for_provider
+    for bare_id in ZEN_FREE_MODELS:
+        assert bare_id not in GO_MODEL_TRANSPORT, (
+            f"Free model {bare_id} must not be in GO_MODEL_TRANSPORT"
+        )
+    go_models = models_for_provider("opencode_go")
+    for bare_id in ZEN_FREE_MODELS:
+        assert bare_id not in go_models, (
+            f"Free model {bare_id} must not be in opencode_go provider"
+        )
+
+
+def test_contract_zen_free_models_disjoint_from_paid():
+    """Free model IDs must be disjoint from paid Zen models and Go transport keys."""
+    assert ZEN_FREE_MODELS.keys().isdisjoint(ZEN_MODELS), (
+        f"Free models overlap with ZEN_MODELS: "
+        f"{ZEN_FREE_MODELS.keys() & ZEN_MODELS}"
+    )
+    assert ZEN_FREE_MODELS.keys().isdisjoint(GO_MODEL_TRANSPORT.keys()), (
+        f"Free models overlap with GO_MODEL_TRANSPORT: "
+        f"{ZEN_FREE_MODELS.keys() & GO_MODEL_TRANSPORT.keys()}"
+    )
+
+
+def test_contract_zen_free_model_labels_indicate_free():
+    """Free model labels must include '(Free)' for clear UI identification."""
+    from coworker.providers.matrix import MATRIX
+    for bare_id in ZEN_FREE_MODELS:
+        full = f"opencode:{bare_id}"
+        entry = MATRIX[full]
+        assert "(Free" in entry.label, (
+            f"Free model {full} label '{entry.label}' missing '(Free' indicator"
+        )
+
+
+def test_contract_zen_free_models_capabilities():
+    """Free models must have the same conservative capabilities as paid Zen models."""
+    for bare_id in ZEN_FREE_MODELS:
+        caps = capabilities_for(f"opencode:{bare_id}")
+        assert caps.tools is True
+        assert caps.streaming is True
+        assert caps.parallel_tool_calls is True
+        assert caps.vision is False
+
+
+def test_contract_zen_free_models_route_to_opencode():
+    """Free models under opencode: prefix must route to the opencode provider."""
+    from coworker.providers.router import ProviderRouter
+    router = ProviderRouter.__new__(ProviderRouter)
+    for bare_id in ZEN_FREE_MODELS:
+        full = f"opencode:{bare_id}"
+        assert router._provider_name(full) == "opencode"
+        assert ProviderRouter._bare(full) == bare_id
+
+
+# ---------------------------------------------------------------------------
+# 5. Contract: builder key resolution across siblings
 # ---------------------------------------------------------------------------
 
 def test_contract_key_resolution_profile():
@@ -375,10 +464,13 @@ def test_contract_stream_text_deltas():
         _fake_chunk(finish="stop"),
     ]
     provider = OpenAIProvider(client=_FakeStreamClient(chunks))
-    out = list(provider.stream(model="grok-4.5", messages=[]))
+    out = list(provider.stream(model="deepseek-v4-flash-free", messages=[]))
     assert [c.text_delta for c in out if c.text_delta] == ["Hello", " world"]
-    assert out[-1].turn.text == "Hello world"
-    assert out[-1].turn.finish_reason == "stop"
+    terminal = [c for c in out if c.turn]
+    assert len(terminal) == 1
+    assert terminal[-1].turn.text == "Hello world"
+    assert "".join(c.text_delta for c in out if c.text_delta) == terminal[-1].turn.text
+    assert terminal[-1].turn.finish_reason == "stop"
 
 
 def test_contract_stream_reasoning_content():
@@ -437,6 +529,88 @@ def test_contract_stream_tool_call_accumulation():
     assert turn.tool_calls[0] == ToolCall(
         id="call_1", name="read_file", arguments={"path": "a.py"}
     )
+
+
+def test_contract_stream_free_model_tool_call_accumulation():
+    """A free Zen model's streamed tool fragments form an agent-loop turn."""
+    fragments = [
+        SimpleNamespace(index=0, id="call_free", function=SimpleNamespace(name="read_file", arguments='{"pa')),
+        SimpleNamespace(index=0, id=None, function=SimpleNamespace(name=None, arguments='th":"a.py"}')),
+    ]
+    chunks = [_fake_chunk(tool_call=fragment) for fragment in fragments]
+    chunks.append(_fake_chunk(finish="tool_calls"))
+    provider = OpenAIProvider(client=_FakeStreamClient(chunks))
+    out = list(provider.stream(model="deepseek-v4-flash-free", messages=[], tools=[{"type": "function"}]))
+    turn = out[-1].turn
+    assert turn is not None and turn.finish_reason == "tool_calls"
+    assert turn.tool_calls == [ToolCall(id="call_free", name="read_file", arguments={"path": "a.py"})]
+    assert turn.has_tool_calls
+
+
+def test_contract_zen_free_http_request_uses_zen_endpoint(respx_mock):
+    """Normal construction sends an OpenAI-compatible request to Zen, not Go."""
+    import httpx
+
+    route = respx_mock.post(f"{OPCODE_ZEN_ENDPOINT}/chat/completions").mock(
+        return_value=httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": "ok", "tool_calls": None}, "finish_reason": "stop"}],
+        })
+    )
+    provider = build_provider_client("opencode", {"api_key": "test-key"}, None)
+    turn = provider.complete(
+        model="deepseek-v4-flash-free",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "read_file", "parameters": {}}}],
+    )
+    assert turn.text == "ok"
+    assert route.called
+    request = route.calls.last.request
+    assert str(request.url) == f"{OPCODE_ZEN_ENDPOINT}/chat/completions"
+    assert request.headers["Authorization"] == "Bearer test-key"
+    payload = json.loads(request.content)
+    assert payload["model"] == "deepseek-v4-flash-free"
+    assert payload["messages"] == [{"role": "user", "content": "hello"}]
+    assert payload.get("stream", False) is False
+    assert payload["tools"][0]["function"]["name"] == "read_file"
+
+
+def test_contract_zen_free_http_stream_request(respx_mock):
+    """HTTP contract for Zen free model streaming: endpoint, auth, payload, response parsing."""
+    import httpx
+
+    def _streaming_response():
+        yield b'data: {"choices":[{"delta":{"content":"Hello "},"finish_reason":null}]}\n\n'
+        yield b'data: {"choices":[{"delta":{"content":"world"},"finish_reason":null}]}\n\n'
+        yield b'data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}\n\n'
+        yield b"data: [DONE]\n\n"
+
+    route = respx_mock.post(f"{OPCODE_ZEN_ENDPOINT}/chat/completions").mock(
+        return_value=httpx.Response(200, text="", content=_streaming_response()),
+    )
+    provider = build_provider_client("opencode", {"api_key": "test-key-stream"}, None)
+    chunks = list(provider.stream(
+        model="deepseek-v4-flash-free",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "read_file", "parameters": {}}}],
+    ))
+    assert route.called
+    request = route.calls.last.request
+    assert str(request.url) == f"{OPCODE_ZEN_ENDPOINT}/chat/completions"
+    assert request.headers["Authorization"] == "Bearer test-key-stream"
+    payload = json.loads(request.content)
+    assert payload["model"] == "deepseek-v4-flash-free"
+    assert payload["messages"] == [{"role": "user", "content": "hi"}]
+    assert payload.get("stream") is True
+    assert payload["tools"][0]["function"]["name"] == "read_file"
+
+    text_deltas = [c.text_delta for c in chunks if c.text_delta is not None]
+    assert len(text_deltas) == 2
+    assert "".join(text_deltas) == "Hello world"
+    # Terminal turn carries the full accumulated text.
+    terminal_turns = [c.turn for c in chunks if c.turn is not None]
+    assert len(terminal_turns) == 1
+    assert terminal_turns[0].text == "Hello world"
+    assert terminal_turns[0].finish_reason == "stop"
 
 
 # ---------------------------------------------------------------------------
@@ -778,7 +952,7 @@ def test_contract_errors_model_not_found():
     assert msg is not None and "model" in msg.lower()
 
 
-def test_contract_errors_model_not_found():
+def test_contract_errors_model_not_found_provider():
     from coworker.providers.errors import friendly_model_error
     exc = Exception("model_not_found")
     err = friendly_model_error("opencode_go", exc)
@@ -786,7 +960,7 @@ def test_contract_errors_model_not_found():
     assert "opencode_go" in err
 
 
-def test_contract_errors_insufficient_quota():
+def test_contract_errors_insufficient_quota_provider():
     from coworker.providers.errors import friendly_model_error
     exc = Exception("insufficient_quota")
     err = friendly_model_error("opencode_go", exc)
@@ -841,23 +1015,48 @@ def test_contract_verify_http_500_and_429():
         assert "429" in str(res["error"]) or "rate limit" in res["error"].lower()
 
 
-def test_contract_mock_zen_complete_and_stream():
-    """Verify complete and stream calls work for OpenCode Zen models via mock endpoint."""
+def test_contract_mock_zen_free_model_complete():
+    """Verify complete call works for OpenCode Zen free model via mock client."""
     fake_client = SimpleNamespace()
-    
+
     def fake_create(**kwargs):
-        assert kwargs["model"] == "deepseek-v4-flash"
+        assert kwargs["model"] == "deepseek-v4-flash-free"
         msg = SimpleNamespace(content="Zen response content", tool_calls=None, reasoning_content=None)
         choice = SimpleNamespace(message=msg, finish_reason="stop")
         return SimpleNamespace(choices=[choice], usage=None)
 
     fake_client.chat = SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+
+    provider = build_provider_client("opencode", {"api_key": "oc_test_zen"}, None)
+    provider._client = fake_client
+
+    turn = provider.complete(model="deepseek-v4-flash-free", messages=[{"role": "user", "content": "hello Zen"}])
+    assert turn.text == "Zen response content"
+
+
+def test_contract_mock_zen_free_model_stream():
+    """Verify streaming call works for OpenCode Zen free model via mock client."""
+    fake_client = SimpleNamespace()
+    
+    def fake_create_stream(**kwargs):
+        assert kwargs["model"] == "deepseek-v4-flash-free"
+        def chunk_gen():
+            delta1 = SimpleNamespace(content="Zen ", tool_calls=None, reasoning_content=None)
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=delta1)])
+            delta2 = SimpleNamespace(content="streaming", tool_calls=None, reasoning_content=None)
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=delta2)])
+        return chunk_gen()
+
+    fake_client.chat = SimpleNamespace(completions=SimpleNamespace(create=fake_create_stream))
     
     provider = build_provider_client("opencode", {"api_key": "oc_test_zen"}, None)
     provider._client = fake_client
 
-    turn = provider.complete(model="deepseek-v4-flash", messages=[{"role": "user", "content": "hello Zen"}])
-    assert turn.text == "Zen response content"
+    chunks = list(provider.stream(model="deepseek-v4-flash-free", messages=[{"role": "user", "content": "hello"}]))
+    text_deltas = [c.text_delta for c in chunks if c.text_delta is not None]
+    assert len(text_deltas) == 2
+    assert text_deltas[0] == "Zen "
+    assert text_deltas[1] == "streaming"
 
 
 def test_contract_stream_mid_stream_disconnect():
@@ -890,7 +1089,7 @@ def test_contract_stream_mid_stream_disconnect():
 
 
 
-def test_contract_errors_insufficient_quota():
+def test_contract_errors_insufficient_quota_for_model():
     from coworker.providers.errors import friendly_model_error
     exc = Exception("insufficient_quota")
     msg = friendly_model_error("deepseek-v4-flash", exc)
