@@ -1,12 +1,12 @@
 # OpenCode Go / Zen provider integration plan
 
-Status: ✅ implementation verified; Zen live model acceptance pending credits (2026-07-26)
+Status: ✅ implementation verified; Zen free-model live acceptance complete; paid model pending credits (2026-07-27)
 
 - [x] All 131 targeted Python tests pass across 4 test files (contract 39/39 + 2 skipped Zen live, providers 32/32, router 45/45, verify 15/15)
 - [x] All 8 GUI E2E tests pass (`provider-keys.spec.ts`)
 - [x] Go live smoke: complete ✅, stream ✅ — `deepseek-v4-flash` on `opencode_go` endpoint
-- [x] Zen live smoke: endpoint verification ✅ (reachable, key accepted)
-- [ ] Zen live model completion/stream/tool acceptance — pending separate Zen credits
+- [x] Zen free-model live smoke: verify ✅, complete ✅, stream ✅, tool call ✅ — `deepseek-v4-flash-free` on `opencode` endpoint
+- [ ] Zen paid-model live acceptance (complete/stream) — pending Zen credits top-up
 - Pre-existing failures: `test_code_tools.py` (Windows paths), `test_config.py` (Windows stat bits) — unrelated to OpenCode
 - Mock contract tests cover streaming, tool calls, tool result continuation, reasoning, cancellation
 Target branch: `dev`
@@ -94,7 +94,8 @@ The implementation must verify exact API slugs from OpenCode setup/model metadat
 - [x] Saving one key marks both groups configured; removing it clears both without leaking the value.
 - [x] Every verified Go model appears under `opencode_go:` and is selectable.
 - [x] Zen exposes only verified Go-overlap models.
-- [ ] At least one Zen model can complete a turn, stream text, execute a tool, and continue after its result; blocked by missing Zen credits.
+- [x] Zen free-model (`deepseek-v4-flash-free`) completes a turn ✅, streams text ✅, executes a tool ✅, and continues after its result ✅
+- [ ] Zen paid-model acceptance — pending Zen credits top-up
 - [x] At least one Go model completes the live smoke path.
 - [x] Existing providers remain unchanged.
 - [x] No API key, live response, or CodeGraph database is committed.
