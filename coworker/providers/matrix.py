@@ -156,13 +156,14 @@ MATRIX: dict[str, ModelEntry] = {
     "opencode:qwen3.5-plus": ModelEntry("Qwen3.5 Plus · OpenCode Zen"),
     # -- OpenCode Zen Free (temporarily free, Zen-ONLY, no Go equivalent) -------------
     # Documented upstream 2026-07-25. Time-limited availability, no Zen balance needed.
-    # Privacy caveat from upstream docs: big-pickle, north-mini-code-free, and
-    # nemotron-3-ultra-free may retain prompts for model training during their free period.
+    # All Zen Free models currently carry "data may be retained" as a conservative
+    # privacy notice; upstream docs for big-pickle, north-mini-code-free, and
+    # nemotron-3-ultra-free specifically note prompt retention for training.
     "opencode:big-pickle": ModelEntry("Big Pickle · OpenCode Zen (Free, data may be retained)"),
-    "opencode:deepseek-v4-flash-free": ModelEntry("DeepSeek V4 Flash Free · OpenCode Zen (Free)"),
-    "opencode:mimo-v2.5-free": ModelEntry("MiMo-V2.5 Free · OpenCode Zen (Free)"),
-    "opencode:laguna-s-2.1-free": ModelEntry("Laguna-S-2.1 Free · OpenCode Zen (Free)"),
-    "opencode:ling-3.0-flash-free": ModelEntry("Ling 3.0 Flash Free · OpenCode Zen (Free)"),
+    "opencode:deepseek-v4-flash-free": ModelEntry("DeepSeek V4 Flash Free · OpenCode Zen (Free, data may be retained)"),
+    "opencode:mimo-v2.5-free": ModelEntry("MiMo-V2.5 Free · OpenCode Zen (Free, data may be retained)"),
+    "opencode:laguna-s-2.1-free": ModelEntry("Laguna-S-2.1 Free · OpenCode Zen (Free, data may be retained)"),
+    "opencode:ling-3.0-flash-free": ModelEntry("Ling 3.0 Flash Free · OpenCode Zen (Free, data may be retained)"),
     "opencode:north-mini-code-free": ModelEntry("North Mini Code Free · OpenCode Zen (Free, data may be retained)"),
     "opencode:nemotron-3-ultra-free": ModelEntry("Nemotron-3 Ultra Free · OpenCode Zen (Free, data may be retained)"),
 }

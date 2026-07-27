@@ -66,8 +66,9 @@ ZEN_MODELS = {k for k in GO_MODEL_TRANSPORT if k in {
 
 # Zen Free models — Zen-ONLY, not available on Go. Time-limited availability (2026-07-25).
 # Free of charge, no Zen balance required.
-# Privacy caveat: big-pickle, north-mini-code-free, and nemotron-3-ultra-free may
-# retain prompts for model training during their free period per upstream docs.
+# Privacy caveat: All Zen Free models are labeled "data may be retained" as a
+# conservative notice. Upstream docs for big-pickle, north-mini-code-free, and
+# nemotron-3-ultra-free specifically note prompt retention for training.
 ZEN_FREE_MODELS: dict[str, str] = {model: TRANSPORT_OPENAI for model in [
     "big-pickle",
     "deepseek-v4-flash-free",
