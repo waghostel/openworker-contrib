@@ -1,6 +1,6 @@
 # OpenCode Go / Zen implementation follow-up plan
 
-Status: planned
+Status: in progress — Zen contract verified via live free-model smoke tests (2026-07-27)
 Target branch: `dev`
 Repository: `openworker-private`
 
@@ -19,11 +19,13 @@ Finish and validate the existing OpenCode Go / Zen implementation against the re
 
 ### 1. Establish the verified OpenCode contract
 
-- Inspect the official OpenCode Go and Zen documentation and setup/model metadata.
-- Confirm the exact Go and Zen base URLs, authentication header, model slugs, request schema, streaming event format, tool-call format, reasoning fields, error responses, and supported capabilities.
-- Determine whether verification should use `/models`, a lightweight completion, or another documented endpoint.
-- Record the verified model-to-transport mapping and Go/Zen overlap in a repository-local design note or test fixture.
-- Mark unavailable or unverified advertised models explicitly rather than silently substituting IDs.
+- [x] Go base URL: `https://api.opencode.ai/zen/go/v1` — confirmed via live smoke tests (complete, stream, tool call).
+- [x] Zen base URL: `https://api.opencode.ai/zen/v1` — confirmed via live free-model smoke tests (complete, stream, tool call).
+- [x] Authentication: `Authorization: Bearer <OPENCODE_API_KEY>` header — confirmed.
+- [x] Zen free model `deepseek-v4-flash-free`: completion ✅, streaming ✅, tool call ✅ verified live.
+- [ ] Zen paid-model acceptance — pending credits top-up.
+- [ ] Record the verified model-to-transport mapping and Go/Zen overlap in a repository-local design note or test fixture.
+- [ ] Mark unavailable or unverified advertised models explicitly rather than silently substituting IDs.
 
 ### 2. Reconcile provider construction with the contract
 
