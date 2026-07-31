@@ -23,6 +23,7 @@ import minimax from "./logos/minimax.svg";
 import xai from "./logos/xai.svg";
 import meta from "./logos/meta.svg";
 import opencode from "./logos/opencode.svg";
+import openaicodex from "./logos/openaicodex.svg";
 
 export const PROVIDER_LOGOS: Record<string, string> = {
   anthropic,
@@ -44,11 +45,13 @@ export const PROVIDER_LOGOS: Record<string, string> = {
   xai,
   opencode_go: opencode,
   opencode: opencode,
+  "openai-codex": openaicodex,
 };
 
 export const PROVIDER_ORDER = [
   "anthropic",
   "openai",
+  "openai-codex",
   "gemini",
   "meta",
   "ollama",

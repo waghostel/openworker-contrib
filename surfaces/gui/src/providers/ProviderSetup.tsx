@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  codexLogin,
+  codexLogout,
+  getCodexStatus,
   getProviders,
   removeProvider,
   setProvider,
   verifyProvider,
   type ProviderField as ProviderFieldT,
+  type CodexStatus,
   type ProviderInfo,
 } from "../api";
 import { openExternal } from "../tauri";
@@ -94,6 +98,11 @@ export interface ProviderSetupState {
   // owner-hit 2026-07-23: the budget silently never saved).
   saveField: (key: string) => Promise<void>;
   fieldSaved: string | null; // field key flashing "✓ Saved"
+  // Codex OAuth state
+  codexStatus: CodexStatus | null;
+  checkingCodexStatus: boolean;
+  handleCodexLogin: () => Promise<void>;
+  handleCodexLogout: () => Promise<void>;
 }
 
 export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetupState {
@@ -113,14 +122,25 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   // Which non-secret field just blur-saved (flashes "✓ Saved" in the input).
   const [fieldSaved, setFieldSaved] = useState<string | null>(null);
   const fieldSavedTimer = useRef<number | null>(null);
+  const mountedRef = useRef(true); // guards polling against stale ticks after unmount
+  // Codex OAuth state
+  const [codexStatus, setCodexStatus] = useState<CodexStatus | null>(null);
+  const [checkingCodexStatus, setCheckingCodexStatus] = useState(false);
 
   const refreshProviders = () =>
     getProviders()
       .then(setProviders)
       .catch(() => {});
   useEffect(() => {
+    mountedRef.current = true;
     refreshProviders();
+    // Kick off Codex OAuth status fetch so the gallery card doesn't show
+    // "Checking…" indefinitely.
+    getCodexStatus()
+      .then(setCodexStatus)
+      .catch(() => setCodexStatus(null));
     return () => {
+      mountedRef.current = false;
       if (backTimer.current) window.clearTimeout(backTimer.current);
     };
   }, []);
@@ -139,6 +159,19 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
     setDirty(!!draft && Object.values(draft).some(Boolean));
     setVerify({ state: "idle" });
     setShowEndpoint(false);
+    // Auto-fetch Codex OAuth status when selecting the Codex provider
+    if (name === "openai-codex") {
+      setCheckingCodexStatus(true);
+      getCodexStatus()
+        .then(setCodexStatus)
+        .catch(() => setCodexStatus(null))
+        .finally(() => {
+          setCheckingCodexStatus(false);
+          refreshProviders(); // sync gallery state with fetched status
+        });
+    } else {
+      setCodexStatus(null);
+    }
   };
 
   const backToGallery = () => {
@@ -155,6 +188,24 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   // you back to the gallery, where the card now wears its ✓ — no extra clicks).
   const runTestAndSave = async (): Promise<boolean> => {
     if (!sel) return false;
+    // OAuth providers skip the verify/save flow — just check signed-in state
+    if (sel === "openai-codex") {
+      if (!codexStatus?.signed_in && codexStatus?.status !== "expired") {
+        setVerify({ state: "error", msg: "Not signed in to ChatGPT/Codex OAuth." });
+        return false;
+      }
+      setVerify({ state: "ok" });
+      setDirty(false);
+      setDrafts((d) => ({ ...d, [sel]: {} }));
+      await refreshProviders();
+      opts?.onSaved?.();
+      backTimer.current = window.setTimeout(() => {
+        setDrafts((d) => ({ ...d, [sel]: {} }));
+        setSel(null);
+        setVerify({ state: "idle" });
+      }, 900);
+      return true;
+    }
     setVerify({ state: "testing" });
     const res = await verifyProvider(sel, fields).catch(() => ({ ok: false, error: "unreachable" }));
     if (!res.ok) {
@@ -200,6 +251,49 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
     fieldSavedTimer.current = window.setTimeout(() => setFieldSaved(null), 1400);
   };
 
+  // Codex OAuth: poll status until signed in (or timeout).
+  const handleCodexLogin = useCallback(async () => {
+    if (!sel) return;
+    setVerify({ state: "testing" });
+    const loginRes = await codexLogin();
+    if (!loginRes.ok) {
+      setVerify({ state: "error", msg: "Login failed — could not open browser." });
+      return;
+    }
+    // Poll for status (up to ~2 min, same pattern as waitForCloudSignIn)
+    let polls = 0;
+    const tick = async (): Promise<void> => {
+      if (!mountedRef.current) return;
+      polls += 1;
+      const s = await getCodexStatus().catch(() => null);
+      if (s?.signed_in || s?.status === "expired") {
+        setCodexStatus(s);
+        setVerify({ state: "idle" });
+        await refreshProviders();
+        opts?.onSaved?.();
+        return;
+      }
+      if (polls >= 90) {
+        // Timed out — just update with whatever we got
+        setCodexStatus(s);
+        setVerify({ state: "idle" });
+        return;
+      }
+      await new Promise((r) => setTimeout(r, polls < 40 ? 500 : 2000));
+      if (!mountedRef.current) return;
+      return tick();
+    };
+    await tick();
+  }, [sel, refreshProviders, opts]);
+
+  const handleCodexLogout = useCallback(async () => {
+    if (!sel) return;
+    await codexLogout().catch(() => {});
+    setCodexStatus({ signed_in: false, status: "signed_out" });
+    await refreshProviders();
+    opts?.onSaved?.();
+  }, [sel, refreshProviders, opts]);
+
   // Settings-only: forget the stored key; the card reverts to "Not set up".
   const removeKey = async () => {
     if (!sel) return;
@@ -217,6 +311,36 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   };
 
   const statusFor = (p: ProviderInfo, o?: { lastUsed?: boolean }) => {
+    // Codex OAuth: show sign-in state from the status endpoint
+    if (p.oauth) {
+      if (codexStatus === null) {
+        return <span className="block text-[11.5px] text-faint truncate">Checking…</span>;
+      }
+      if (codexStatus.status === "expired") {
+        return (
+          <span className="block text-[11.5px] text-warn font-medium truncate">
+            ✓ Signed in (expired) — refresh needed
+            {codexStatus.account ? <span className="text-muted font-normal"> as {codexStatus.account}</span> : ""}
+          </span>
+        );
+      }
+      if (codexStatus.status === "refresh_failed") {
+        return (
+          <span className="block text-[11.5px] text-warn font-medium truncate">
+            ⚠ Signed in (refresh failed)
+            {codexStatus.account ? <span className="text-muted font-normal"> as {codexStatus.account}</span> : ""}
+          </span>
+        );
+      }
+      if (codexStatus.signed_in) {
+        return (
+          <span className="block text-[11.5px] text-ok font-medium truncate">
+            ✓ Signed in{codexStatus.account ? <span className="text-muted font-normal"> as {codexStatus.account}</span> : ""}
+          </span>
+        );
+      }
+      return <span className="block text-[11.5px] text-faint truncate">Not signed in</span>;
+    }
     if (p.configured && p.needs_key) {
       const used = o?.lastUsed ? relTime(p.last_used_at) : null;
       return (
@@ -270,6 +394,10 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
       if (backTimer.current) window.clearTimeout(backTimer.current);
     },
     statusFor,
+    codexStatus,
+    checkingCodexStatus,
+    handleCodexLogin,
+    handleCodexLogout,
   };
 }
 
@@ -405,6 +533,7 @@ export function ProviderForm({
       </div>
       {info?.blurb && <p className="text-[11.5px] text-faint mt-1">{info.blurb}</p>}
 
+<<<<<<< HEAD
       {fieldsAll
         .filter(
           (f) =>
@@ -486,38 +615,153 @@ export function ProviderForm({
           </div>
         </div>
       )}
+=======
+      {/* Codex OAuth UI */}
+      {(info?.oauth || sel === "openai-codex") ? (
+        <div className="mt-3 space-y-2">
+          {(() => {
+            if (ps.checkingCodexStatus) {
+              return <span className="text-[13px] text-faint">Checking status…</span>;
+            }
+            const isCodexSignedIn = ps.codexStatus?.signed_in || ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed";
+            if (isCodexSignedIn) {
+              const expiredLabel = ps.codexStatus?.status === "expired"
+                ? <span className="block text-[13px] text-warn font-medium">⚠ Signed in (expired) — will refresh on next use</span>
+                : ps.codexStatus?.status === "refresh_failed"
+                ? <span className="block text-[13px] text-warn font-medium">⚠ Signed in (refresh failed) — sign in again</span>
+                : <span className="block text-[13px] text-ok font-medium">✓ Signed in{ps.codexStatus.account ? <span className="text-muted font-normal"> as {ps.codexStatus.account}</span> : ""}</span>;
+              return (
+                <>
+                  {expiredLabel}
+                  {ps.codexStatus.expires_at && (
+                    <span className="block text-[11.5px] text-faint">
+                      Expires {new Date(ps.codexStatus.expires_at).toLocaleString()}
+                    </span>
+                  )}
+                  <button
+                    className="px-4 py-2 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong hover:text-warnInk"
+                    onClick={() => void ps.handleCodexLogout()}
+                    data-testid={`${tp}-codex-signout`}
+                  >
+                    Sign out
+                  </button>
+                </>
+              );
+            }
+            if (ps.verify.state === "testing") {
+              return <span className="text-[13px] text-faint">Opening browser…</span>;
+            }
+            return (
+              <button
+                className="px-5 py-2.5 rounded-lg bg-accentSoft text-accent text-[13px] font-semibold hover:brightness-95 disabled:opacity-40"
+                onClick={() => void ps.handleCodexLogin()}
+                disabled={ps.verify.state === "testing"}
+                data-testid={`${tp}-codex-signin`}
+              >
+                Sign in with OpenAI
+              </button>
+            );
+          })()}
+        </div>
+      ) : (
+        /* Standard key / keyless form fields */
+        <>
+          {(info?.fields || []).map((f) => {
+            const keyed = (info?.fields || []).some((x) => x.secret);
+            // A keyed provider's base_url is an expert option — it renders BELOW the key-help
+            // line as its own advanced section (owner nit 2026-07-19), not inside the loop.
+            if (f.key === "base_url" && keyed) return null;
+            const testable =
+              (f.secret && f.key === (info?.fields || []).find((x) => x.secret)?.key) ||
+              (!keyed && f.key === (info?.fields || [])[0]?.key);
+            return (
+              <div key={f.key}>
+                <label className={label}>{f.label}</label>
+                <div className="flex gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      className={input + (ps.savedState && f.secret ? " border-ok pr-32" : " border-line")}
+                      type={f.secret ? "password" : "text"}
+                      placeholder={f.secret && ps.credentialed && !ps.dirty ? "••••••••" : f.placeholder}
+                      value={ps.fields[f.key] || ""}
+                      data-testid={`${tp}-field-${f.key}`}
+                      onChange={(e) => ps.setFieldValue(f.key, e.target.value)}
+                      onBlur={f.secret ? undefined : () => void ps.saveField(f.key)}
+                    />
+                    {ps.fieldSaved === f.key && (
+                      <span
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
+                        data-testid={`${tp}-field-saved-${f.key}`}
+                      >
+                        ✓ Saved
+                      </span>
+                    )}
+                    {/* §39: state lives IN the field — no status lines below. */}
+                    {ps.savedState && f.secret && (
+                      <span
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
+                        data-testid={`${tp}-saved-pill`}
+                      >
+                        ✓ Tested &amp; saved
+                      </span>
+                    )}
+                    {ps.savedState && !f.secret && testable && (
+                      <span
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
+                        data-testid={`${tp}-saved-pill`}
+                      >
+                        ✓ Detected
+                      </span>
+                    )}
+                  </div>
+                  {testable && (
+                    <button
+                      className="px-4 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong shrink-0 disabled:opacity-40"
+                      onClick={() => ps.runTestAndSave()}
+                      disabled={ps.verify.state === "testing" || (f.secret && !ps.secretFilled && !ps.credentialed)}
+                      data-testid={`${tp}-test`}
+                    >
+                      {ps.verify.state === "testing" ? "…" : info?.needs_key ? "Test" : "Detect"}
+                    </button>
+                  )}
+                </div>
+                {f.help && !f.secret && <p className="text-[11.5px] text-faint mt-1">{f.help}</p>}
+              </div>
+            );
+          })}
+>>>>>>> f7903ea (feat(gui): add Codex OAuth provider setup UI)
 
-      {info?.needs_key && KEY_HELP[sel] && (
-        <p className="text-[11.5px] text-faint mt-2">
-          No key yet?{" "}
-          <button
-            className="text-muted underline decoration-line underline-offset-2 hover:text-ink"
-            onClick={() => openExternal(KEY_HELP[sel].url)}
-          >
-            Create one at {KEY_HELP[sel].label} ↗
-          </button>{" "}
-          — takes about a minute.
-        </p>
-      )}
-      {info && !info.needs_key && (
-        <p className="text-[11.5px] text-faint mt-2">
-          No API key needed — Ollama runs models on this Mac.{" "}
-          <button
-            className="text-muted underline decoration-line underline-offset-2 hover:text-ink"
-            onClick={() => openExternal("https://ollama.com/download")}
-          >
-            Install Ollama ↗
-          </button>
-        </p>
-      )}
+          {info?.needs_key && KEY_HELP[sel] && (
+            <p className="text-[11.5px] text-faint mt-2">
+              No key yet?{" "}
+              <button
+                className="text-muted underline decoration-line underline-offset-2 hover:text-ink"
+                onClick={() => openExternal(KEY_HELP[sel].url)}
+              >
+                Create one at {KEY_HELP[sel].label} ↗
+              </button>{" "}
+              — takes about a minute.
+            </p>
+          )}
+          {info && !info.needs_key && (
+            <p className="text-[11.5px] text-faint mt-2">
+              No API key needed — Ollama runs models on this Mac.{" "}
+              <button
+                className="text-muted underline decoration-line underline-offset-2 hover:text-ink"
+                onClick={() => openExternal("https://ollama.com/download")}
+              >
+                Install Ollama ↗
+              </button>
+            </p>
+          )}
 
-      {/* Custom endpoint (keyed providers only): a quiet disclosure BELOW the key help,
-          with enough separation to read as its own advanced row — no explainer copy
-          (owner calls 2026-07-18 + 2026-07-19). */}
-      {(() => {
-        const keyed = (info?.fields || []).some((x) => x.secret);
-        const ep = keyed ? (info?.fields || []).find((f) => f.key === "base_url") : undefined;
-        if (!ep) return null;
+          {/* Custom endpoint (keyed providers only): a quiet disclosure BELOW the key help,
+              with enough separation to read as its own advanced row — no explainer copy
+              (owner calls 2026-07-18 + 2026-07-19). */}
+          {(() => {
+            const keyed = (info?.fields || []).some((x) => x.secret);
+            const ep = keyed ? (info?.fields || []).find((f) => f.key === "base_url") : undefined;
+            if (!ep) return null;
         if (!ps.showEndpoint)
           return (
             <button
@@ -554,6 +798,8 @@ export function ProviderForm({
           </div>
         );
       })()}
+        </>
+      )}
 
       {/* Error line: fixed height so failures never reflow the form. */}
       <div className="mt-3 min-h-[19px] text-[12.5px]">

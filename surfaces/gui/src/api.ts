@@ -1320,6 +1320,7 @@ export interface ProviderInfo {
   name: string;
   title: string;
   needs_key: boolean;
+  oauth?: boolean; // true for OAuth-based auth (openai-codex)
   fields: ProviderField[];
   configured: boolean;
   values: Record<string, string>; // non-secret stored values (e.g. base_url), for prefilling
@@ -1365,6 +1366,33 @@ export async function verifyProvider(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, fields }),
   });
+  return res.json();
+}
+
+// -- Codex OAuth (ChatGPT / Codex model provider) -------------------------
+
+export interface CodexStatus {
+  signed_in: boolean;
+  status?: "signed_in" | "expired" | "refresh_failed" | "signed_out";
+  account?: string;
+  expires_at?: string;
+}
+
+/** GET /v1/providers/openai-codex/status — check Codex OAuth sign-in state. */
+export async function getCodexStatus(): Promise<CodexStatus> {
+  const res = await fetch(`${httpBase()}/v1/providers/openai-codex/status`);
+  return res.json();
+}
+
+/** POST /v1/providers/openai-codex/login — open browser for Codex OAuth sign-in. */
+export async function codexLogin(): Promise<{ ok: boolean; authorize_url?: string }> {
+  const res = await fetch(`${httpBase()}/v1/providers/openai-codex/login`, { method: "POST" });
+  return res.json();
+}
+
+/** POST /v1/providers/openai-codex/logout — clear Codex OAuth tokens. */
+export async function codexLogout(): Promise<{ ok: boolean; signed_in?: boolean }> {
+  const res = await fetch(`${httpBase()}/v1/providers/openai-codex/logout`, { method: "POST" });
   return res.json();
 }
 
