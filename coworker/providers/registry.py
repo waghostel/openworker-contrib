@@ -16,13 +16,19 @@ MaaS endpoint), and `ollama` (local, OpenAI-compatible `/v1`).
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+logger = logging.getLogger("coworker.providers.registry")
+
 from .anthropic_provider import AnthropicProvider
 from .base import ProviderClient
 from .bedrock_provider import BedrockProvider
+from .codex_auth import access_token, clear_token as codex_clear_token, status as codex_status
+from .codex_config import CODEX_RESPONSES_ENDPOINT
+from .codex_provider import CodexProvider
 from .gemini_provider import GeminiProvider
 from .openai_provider import OpenAIProvider
 from .opencode_contract import OPCODE_GO_ENDPOINT, OPCODE_ZEN_ENDPOINT
@@ -181,6 +187,29 @@ def _build_ollama(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     # string, so we pass a placeholder. `base_url` comes from the stored profile (or the default).
     base_url = _normalize_ollama_url((profile or {}).get("base_url"))
     return OpenAIProvider(api_key="ollama", base_url=base_url)
+
+
+def _build_codex(profile: dict[str, Any], secrets: Any) -> ProviderClient:
+    """Build a Codex provider that resolves its access token from SecretStore at call time."""
+
+    def token_resolver() -> Optional[str]:
+        try:
+            return access_token(secrets)
+        except Exception:
+            logger.error("Codex token resolver failed")
+            return None
+
+    def clear_token() -> None:
+        codex_clear_token(secrets)
+
+    # Allow override via environment variable for testing or self-hosted endpoints.
+    default_endpoint = os.environ.get("CODEX_API_BASE", "").strip() or CODEX_RESPONSES_ENDPOINT
+    base_url = ((profile or {}).get("base_url") or "").strip() or default_endpoint
+    return CodexProvider(
+        token_resolver=token_resolver,
+        codex_clear_token=clear_token,
+        base_url=base_url,
+    )
 
 
 def _openai_compat(vendor: str, default_base_url: str, env_key: Optional[str] = None):
@@ -642,6 +671,24 @@ DESCRIPTORS: list[ProviderDescriptor] = [
         base_url="https://openrouter.ai/api/v1",
         recommended_model="z-ai/glm-5.2",
         env_key="OPENROUTER_API_KEY",
+    ),
+    ProviderDescriptor(
+        name="openai-codex",
+        title="ChatGPT / Codex (OAuth)",
+        needs_key=False,
+        fields=[
+            ProviderField(
+                "base_url",
+                "Custom endpoint (optional)",
+                secret=False,
+                required=False,
+                placeholder=CODEX_RESPONSES_ENDPOINT,
+                help="Leave blank for the default OpenAI Responses endpoint.",
+            ),
+        ],
+        build=_build_codex,
+        recommended_model="chatgpt-4o",
+        blurb="OAuth sign-in for ChatGPT/Codex models — no API key needed.",
     ),
     ProviderDescriptor(
         name="ollama",

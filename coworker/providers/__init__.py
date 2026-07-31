@@ -8,6 +8,14 @@ from .base import (
     ToolCall,
 )
 from .capabilities import capabilities_for
+from .codex_auth import (
+    access_token as codex_access_token,
+    begin_login as codex_begin_login,
+    complete_login as codex_complete_login,
+    logout as codex_logout,
+    status as codex_status,
+)
+from .codex_provider import CodexProvider
 from .gemini_provider import GeminiProvider
 from .openai_provider import OpenAIProvider, resolve_api_key
 from .registry import (
@@ -35,6 +43,7 @@ __all__ = [
     "GeminiProvider",
     "OpenAIProvider",
     "VertexProvider",
+    "CodexProvider",
     "resolve_api_key",
     "capabilities_for",
     "ProviderRouter",
@@ -47,4 +56,9 @@ __all__ = [
     "descriptor_configured",
     "detect_provider",
     "verify_provider_key",
+    "codex_access_token",
+    "codex_begin_login",
+    "codex_complete_login",
+    "codex_logout",
+    "codex_status",
 ]

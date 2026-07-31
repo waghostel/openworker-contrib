@@ -57,6 +57,19 @@ MATRIX: dict[str, ModelEntry] = {
     "gpt-5.6-terra": ModelEntry("GPT-5.6 Terra · OpenAI", _AGENTIC_VISION, 400_000),
     "gpt-5.6-luna": ModelEntry("GPT-5.6 Luna · OpenAI", _AGENTIC_VISION, 400_000),
     "gpt-5.5": ModelEntry("GPT-5.5 · OpenAI", _AGENTIC_VISION, 400_000),
+    # Codex OAuth models (Responses API via OAuth access token).
+    # CAUTION: This is a CONSERVATIVE fallback list. Actual model availability
+    # depends entirely on the OAuth account's entitlement — the token obtained
+    # through the PKCE flow carries the account's specific plan/org entitlements.
+    # Users with ChatGPT Pro may have access to o3/pro models while Plus users
+    # may only have access to a subset. The Responses API will return a 4xx error
+    # for models the account is not entitled to. These entries serve as the
+    # "known good" suggestions; the provider does NOT probe the catalog endpoint
+    # at this time.
+    "openai-codex:chatgpt-4o": ModelEntry("ChatGPT-4o · Codex OAuth", _AGENTIC_VISION),
+    "openai-codex:chatgpt-4o-mini": ModelEntry("ChatGPT-4o mini · Codex OAuth", _AGENTIC_VISION),
+    "openai-codex:o3": ModelEntry("o3 · Codex OAuth", _AGENTIC),
+    "openai-codex:o4-mini": ModelEntry("o4-mini · Codex OAuth", _AGENTIC),
     # Fable 5 (2026-06-09) is GA; its Mythos 5 sibling is approved-orgs-only, so it
     # stays out of a picker meant for the public.
     "anthropic:claude-fable-5": ModelEntry(

@@ -57,6 +57,13 @@ def capabilities_for(model: str) -> ModelCapabilities:
             tools=True, vision=False, parallel_tool_calls=True, streaming=True
         )
 
+    # OpenAI Codex (OAuth): models vary by account entitlement. Assume tools + streaming;
+    # vision and PDF depend on the specific model (conservative defaults).
+    if provider == "openai-codex":
+        return ModelCapabilities(
+            tools=True, vision=False, parallel_tool_calls=True, streaming=True
+        )
+
     # Modern OpenAI GPT models: tools + vision + parallel tool calls + streaming.
     if name.startswith(("gpt-5", "gpt-4")):
         return ModelCapabilities(
