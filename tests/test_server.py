@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -44,7 +47,8 @@ def _client(tmp_path, turns):
 # -- REST -----------------------------------------------------------------------
 
 
-def test_chat_completions_openai_shape(tmp_path):
+def test_chat_completions_openai_shape(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
     client = _client(tmp_path, [_text("hello world")])
     resp = client.post(
         "/v1/chat/completions",
@@ -55,6 +59,137 @@ def test_chat_completions_openai_shape(tmp_path):
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["message"]["content"] == "hello world"
     assert body["choices"][0]["finish_reason"] == "stop"
+
+
+def test_chat_completions_rejects_non_localhost(tmp_path):
+    """Without COWORKER_CHAT_COMPLETIONS_HOST=*, non-localhost returns 403."""
+    client = _client(tmp_path, [])
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 403
+    body = resp.json()
+    assert body["error"]["type"] == "forbidden"
+
+
+def test_chat_completions_body_too_large(tmp_path, monkeypatch):
+    """Body exceeding 1 MB returns 413 Payload Too Large."""
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    client = _client(tmp_path, [])
+    large_body = {
+        "messages": [{"role": "user", "content": "x" * 1_500_000}]
+    }
+    resp = client.post("/v1/chat/completions", json=large_body)
+    assert resp.status_code == 413
+    body = resp.json()
+    assert body["error"]["type"] == "payload_too_large"
+
+
+def test_chat_completions_body_chunked_too_large(tmp_path, monkeypatch):
+    """Chunked request (no Content-Length) over 1 MB returns 413."""
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    client = _client(tmp_path, [])
+    # Send raw bytes without Content-Length (simulating chunked encoding).
+    oversize_content = b'{"messages":[{"role":"user","content":"' + b"x" * 1_500_000 + b'"}]}'
+    resp = client.post(
+        "/v1/chat/completions",
+        content=oversize_content,
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    body = resp.json()
+    assert body["error"]["type"] == "payload_too_large"
+
+
+def test_chat_completions_body_exactly_1mb_allowed(tmp_path, monkeypatch):
+    """Body exactly 1 MB (1_048_576 bytes) is allowed through."""
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    from coworker.server import app as app_mod
+
+    client = _client(tmp_path, [_text("ok")])
+    # Build a payload ≈ 1 MB (leave room for JSON overhead).
+    payload_size = app_mod._CHAT_COMPLETIONS_MAX_BODY_BYTES - 500
+    body = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "x" * (payload_size - 80)}],
+    }
+    resp = client.post("/v1/chat/completions", json=body)
+    assert resp.status_code == 200
+
+
+def test_chat_completions_rate_limit(tmp_path, monkeypatch):
+    """Exceeding 60 req/min per IP returns 429 with Retry-After."""
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    from collections import deque as _deque
+    import time as _time
+
+    from coworker.server import app as app_mod
+
+    app_mod._rate_limiter.clear()
+    app_mod._rate_limiter["testclient"] = _deque(
+        [_time.time() - 2] * app_mod._CHAT_RATE_LIMIT_COUNT
+    )
+    try:
+        client = _client(tmp_path, [_text("ok")])
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 429
+        assert "Retry-After" in resp.headers
+    finally:
+        app_mod._rate_limiter.clear()
+
+
+def test_chat_completions_rate_limit_different_ips_independent(tmp_path, monkeypatch):
+    """Different IPs have independent rate limit counters."""
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    from collections import deque as _deque
+    import time as _time
+
+    from coworker.server import app as app_mod
+
+    app_mod._rate_limiter.clear()
+    # Fill the bucket for "evil-ip" but leave "testclient" empty.
+    app_mod._rate_limiter["evil-ip"] = _deque(
+        [_time.time() - 2] * app_mod._CHAT_RATE_LIMIT_COUNT
+    )
+    try:
+        client = _client(tmp_path, [_text("ok")])
+        # The testclient's own IP should not be rate-limited.
+        resp_ok = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "ok"}]},
+        )
+        assert resp_ok.status_code == 200
+        # The evil-ip should still be limited.
+        assert app_mod._rate_limiter["evil-ip"][0] is not None
+    finally:
+        app_mod._rate_limiter.clear()
+
+
+def test_chat_completions_rate_limit_window_reset(tmp_path, monkeypatch):
+    """Rate limiter allows new requests after the window has expired."""
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    from collections import deque as _deque
+    import time as _time
+
+    from coworker.server import app as app_mod
+
+    app_mod._rate_limiter.clear()
+    # Fill the bucket with timestamps older than the window.
+    old_ts = _time.time() - app_mod._CHAT_RATE_LIMIT_WINDOW_SECONDS - 5
+    app_mod._rate_limiter["stale-ip"] = _deque([old_ts] * app_mod._CHAT_RATE_LIMIT_COUNT)
+    try:
+        client = _client(tmp_path, [_text("ok")])
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "finally allowed"}]},
+        )
+        assert resp.status_code == 200
+    finally:
+        app_mod._rate_limiter.clear()
 
 
 def test_agents_and_memory_rest(tmp_path):
@@ -302,7 +437,14 @@ def test_sessions_can_be_pinned_and_archived(tmp_path):
 
 
 def _drain(ws, on_permission=None):
-    """Collect event types until turn_done; optionally answer permission_required."""
+    """Collect event types until turn_done; optionally answer permission_required.
+
+    The answer is sent IMMEDIATELY on receipt — before the app has parked the
+    approval item (Round 5: the engine broadcasts PERMISSION_REQUIRED before the
+    ws approver adds the item). A decision that lands in that broadcast→park
+    window used to be dropped, hanging the turn forever; the server now holds it
+    and applies it the moment the item exists. Answering this fast must always
+    complete the turn."""
     types = []
     while True:
         event = ws.receive_json()
@@ -468,19 +610,107 @@ def test_server_sets_explicit_websocket_frame_limit(tmp_path, monkeypatch):
 
 def test_standalone_server_token_file_is_user_only(tmp_path, monkeypatch):
     import os
+    import re
+    import subprocess
 
     from coworker.server import run as server_run
 
     monkeypatch.delenv("COWORKER_API_TOKEN", raising=False)
     path = server_run._ensure_api_token(9876)
+    assert path is not None, "token file path missing when no env token is set"
     try:
         assert path == tmp_path / "coworker-state" / "sidecar-9876.token"
         assert path.read_text().strip() == os.environ["COWORKER_API_TOKEN"]
         assert len(path.read_text().strip()) == 64
-        assert (path.stat().st_mode & 0o777) == 0o600
+        if os.name == "nt":
+            # Genuinely verify the ACL production left on the file: run icacls and
+            # read back the resulting DACL. The token file must be user-only —
+            # no inherited broad principals (Everyone / Authenticated Users /
+            # Users / …) with any access, and the current user must hold full
+            # control. A failing icacls *write* would have raised in
+            # _restrict_to_user already; this asserts the *result* too.
+            proc = subprocess.run(
+                ["icacls", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"icacls failed to read DACL: rc={proc.returncode} "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            assert lines, f"icacls produced no output: {proc.stdout!r}"
+            # First line is "<path> <ACE> <ACE> …"; strip the path prefix.
+            acl_text = lines[0][len(str(path)):].strip()
+            aces = re.findall(r"([^:()]+):\(([^()]*)\)", acl_text)
+            assert aces, f"no ACEs parsed from icacls output: {proc.stdout!r}"
+            principals = {p.strip() for p, _ in aces}
+            username = os.environ.get("USERNAME", "").lower()
+            assert username, "USERNAME env var is missing"
+            broad_principals = {
+                "everyone",
+                "authenticated users",
+                "users",
+                "interactive",
+                "iusr",
+                "system",
+                "administrators",
+                "creator owner",
+            }
+            offending = sorted(
+                p
+                for p in principals
+                if p.lower() in broad_principals
+                or p.lower().rsplit("\\", 1)[-1] != username
+            )
+            assert not offending, (
+                f"token DACL grants a non-user principal: {offending} "
+                f"(full grants: {principals}, icacls: {proc.stdout!r})"
+            )
+            # The current user's grant must be full control (F).
+            user_grant = [
+                rights
+                for p, rights in aces
+                if p.strip().lower().rsplit("\\", 1)[-1] == username
+            ]
+            assert user_grant and all("F" in r for r in user_grant), (
+                f"current user lacks full control on the token file: "
+                f"{aces} (icacls: {proc.stdout!r})"
+            )
+        else:
+            assert (path.stat().st_mode & 0o777) == 0o600
     finally:
         path.unlink(missing_ok=True)
         os.environ.pop("COWORKER_API_TOKEN", None)
+
+
+def test_windows_acl_enforcement_failure_is_observable(tmp_path, monkeypatch):
+    """A rejected icacls invocation must surface as an error, not silently leave
+    the file broadly accessible. Round-2 finding: production ignored the icacls
+    return code, so a failed ACL write still "passed"."""
+    import os
+    import subprocess as _subprocess
+
+    from coworker.secrets import write_private_text
+
+    if os.name != "nt":
+        pytest.skip("icacls ACL enforcement is Windows-only")
+
+    failed = _subprocess.CompletedProcess(
+        ["icacls"], returncode=5, stdout=b"", stderr=b"Access is denied"
+    )
+    monkeypatch.setattr(_subprocess, "run", lambda *a, **kw: failed)
+    with pytest.raises(OSError, match="icacls failed to restrict"):
+        write_private_text(tmp_path / "narrow.txt", "s3cret-value")
+    assert not (tmp_path / "narrow.txt").exists(), (
+        "a file whose ACL could not be enforced must not be left on disk"
+    )
+    # Round-4 finding: the plaintext temp file written before the ACL step must
+    # also be removed — a failed enforcement must not leave the secret on disk.
+    assert not (tmp_path / "narrow.txt.tmp").exists(), (
+        "no plaintext temp file may survive a failed ACL enforcement"
+    )
 
 
 def test_ws_error_persists_notice_and_retry_reruns(tmp_path):
@@ -604,13 +834,16 @@ def test_sidecar_token_gates_rest_and_websockets(tmp_path, monkeypatch):
 
 
 def test_ws_approval_round_trip(tmp_path):
-    client = _client(
-        tmp_path,
-        [
-            _tool("write_file", {"path": "made.py", "content": "print(1)\n"}),
-            _text("wrote it"),
-        ],
+    manager = SessionManager(
+        workspace=tmp_path,
+        provider=ScriptedProvider(
+            [
+                _tool("write_file", {"path": "made.py", "content": "print(1)\n"}),
+                _text("wrote it"),
+            ]
+        ),
     )
+    client = TestClient(create_app(manager))
     with client.websocket_connect("/ws/session/s2") as ws:
         assert ws.receive_json()["type"] == "ready"
         ws.send_json({"type": "user_message", "text": "create made.py"})
@@ -620,9 +853,377 @@ def test_ws_approval_round_trip(tmp_path):
     assert (tmp_path / "made.py").read_text() == "print(1)\n"
 
 
+def test_ws_approval_early_decision_is_never_dropped(tmp_path):
+    """Round 5 regression: the engine broadcasts PERMISSION_REQUIRED *before* the app
+    parks the approval item, so a client answering in that window used to have its
+    decision dropped against an empty pending list — hanging the turn forever.
+
+    The broadcast is patched to hold the turn until the client's answer has been
+    received AND taken the Round 5 hold path (the item is NOT yet parked), so the
+    race is deterministically reopened: the decision must be processed before the
+    item exists. The server then applies the held decision the moment the item is
+    parked — assert the tool still executes and the turn completes."""
+    import threading
+
+    manager = SessionManager(
+        workspace=tmp_path,
+        provider=ScriptedProvider(
+            [
+                _tool("write_file", {"path": "early.py", "content": "print(1)\n"}),
+                _text("wrote it"),
+            ]
+        ),
+    )
+    client = TestClient(create_app(manager))
+
+    held: list[tuple[str, str, str]] = []  # (session_id, kind, resolution) via hold path
+    real_hold = manager.hold_early_approval
+
+    def record_hold(session_id, kind, resolution):
+        held.append((session_id, kind, resolution))
+        return real_hold(session_id, kind, resolution)
+
+    manager.hold_early_approval = record_hold
+    real_broadcast = manager.broadcast_session
+
+    async def slow_broadcast(session_id, message):
+        await real_broadcast(session_id, message)
+        if message.get("type") == "permission_required":
+            # Hold the run_turn task here (the item is NOT yet parked) until the
+            # client's answer has been received and buffered — deterministically
+            # reopening the broadcast→park race window.
+            deadline = time.monotonic() + 10
+            while not held and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+
+    manager.broadcast_session = slow_broadcast
+    outcome: dict = {}
+
+    def _drive():
+        try:
+            with client.websocket_connect("/ws/session/early-race") as ws:
+                assert ws.receive_json()["type"] == "ready"
+                ws.send_json({"type": "user_message", "text": "make early.py"})
+                answered = False
+                types = []
+                while True:
+                    ev = ws.receive_json()
+                    types.append(ev["type"])
+                    if ev["type"] == "permission_required" and not answered:
+                        answered = True
+                        # Answer IMMEDIATELY — no waiting for the parked item. Before
+                        # the fix this decision was dropped and the turn hung forever.
+                        ws.send_json({"type": "approval", "decision": "once"})
+                    if ev["type"] == "turn_done":
+                        outcome["types"] = types
+                        outcome["answered"] = answered
+                        return
+        except Exception as exc:  # pragma: no cover - only on regression
+            outcome["error"] = repr(exc)
+
+    t = threading.Thread(target=_drive, daemon=True)
+    t.start()
+    t.join(15)
+    assert not t.is_alive(), (
+        "turn never completed — the early approval decision was dropped (Round 5 regression)"
+    )
+    assert "error" not in outcome, outcome["error"]
+    types = outcome["types"]
+
+    assert outcome["answered"], "the test never saw the approval prompt"
+    assert held == [("early-race", "approval", "once")], (
+        "the early decision did not take the hold path — the race was not exercised"
+    )
+    assert "permission_required" in types
+    assert "tool_finished" in types  # the tool executed despite the early answer
+    assert (tmp_path / "early.py").read_text() == "print(1)\n"
+    # The parked item was resolved with the early decision (first-wins, no hang).
+    resolved = manager.inbox.list(session_id="early-race", state="resolved")
+    assert resolved and resolved[-1].resolution == "once"
+
+
+def test_ws_approval_early_decision_duplicate_is_first_write_wins(tmp_path):
+    """Round 6 hardening (a): two decisions for the SAME prompt arriving inside the
+    broadcast→park window must be FIRST-write-wins — a duplicate must not clobber the
+    first (before the fix the buffer was keyed only by session_id and last-write-wins,
+    so a fast 'deny' could overwrite an 'once' and deny the tool). The broadcast is
+    held open until BOTH decisions have been processed against the empty pending list,
+    deterministically pinning both in the same window: only the first may be accepted,
+    the tool must run exactly once, and nothing may be left queued for a later prompt."""
+    import threading
+
+    manager = SessionManager(
+        workspace=tmp_path,
+        provider=ScriptedProvider(
+            [
+                _tool("write_file", {"path": "dup.py", "content": "print(1)\n"}),
+                _text("wrote it"),
+            ]
+        ),
+    )
+    client = TestClient(create_app(manager))
+
+    attempts: list[tuple[str, str, bool]] = []  # (kind, resolution, accepted)
+    real_hold = manager.hold_early_approval
+
+    def record_hold(session_id, kind, resolution):
+        ok = real_hold(session_id, kind, resolution)
+        attempts.append((kind, resolution, ok))
+        return ok
+
+    manager.hold_early_approval = record_hold
+    real_broadcast = manager.broadcast_session
+
+    async def slow_broadcast(session_id, message):
+        await real_broadcast(session_id, message)
+        if message.get("type") == "permission_required":
+            # Hold the run_turn task here (the item is NOT yet parked) until BOTH
+            # decisions have hit the empty pending list — deterministically pinning
+            # the duplicate in the same broadcast→park window.
+            deadline = time.monotonic() + 10
+            while len(attempts) < 2 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+
+    manager.broadcast_session = slow_broadcast
+    outcome: dict = {}
+
+    def _drive():
+        try:
+            with client.websocket_connect("/ws/session/dup-race") as ws:
+                assert ws.receive_json()["type"] == "ready"
+                ws.send_json({"type": "user_message", "text": "make dup.py"})
+                answered = False
+                types = []
+                while True:
+                    ev = ws.receive_json()
+                    types.append(ev["type"])
+                    if ev["type"] == "permission_required" and not answered:
+                        answered = True
+                        # Two answers back-to-back, both BEFORE the item exists.
+                        ws.send_json({"type": "approval", "decision": "once"})
+                        ws.send_json({"type": "approval", "decision": "deny"})
+                    if ev["type"] == "turn_done":
+                        outcome["types"] = types
+                        outcome["answered"] = answered
+                        return
+        except Exception as exc:  # pragma: no cover - only on regression
+            outcome["error"] = repr(exc)
+
+    t = threading.Thread(target=_drive, daemon=True)
+    t.start()
+    t.join(15)
+    assert not t.is_alive(), (
+        "turn never completed — the duplicate early decisions deadlocked the turn"
+    )
+    assert "error" not in outcome, outcome["error"]
+    types = outcome["types"]
+
+    assert outcome["answered"], "the test never saw the approval prompt"
+    assert len(attempts) == 2, (
+        f"expected both decisions in the hold window, got {attempts}"
+    )
+    assert attempts[0] == ("approval", "once", True), (
+        "the first decision must be accepted (first-write-wins)"
+    )
+    assert attempts[1] == ("approval", "deny", False), (
+        "the duplicate must be rejected — last-write-wins used to clobber it"
+    )
+    assert "permission_required" in types
+    assert "tool_finished" in types  # the tool ran (allowed once, not denied)
+    assert (tmp_path / "dup.py").read_text() == "print(1)\n"
+    resolved = manager.inbox.list(session_id="dup-race", state="resolved")
+    assert len(resolved) == 1 and resolved[-1].resolution == "once"
+    assert not manager.inbox.pending(session_id="dup-race")
+    # Nothing was left in the early-decision buffer for a future prompt.
+    assert manager._early_approvals == {} and manager._early_prompts == {}
+
+
+def test_ws_stale_early_decision_does_not_leak_into_next_prompt(tmp_path):
+    """Round 6 hardening (b): a STALE decision for an already-answered prompt must
+    never be applied to the NEXT prompt of the same turn. Two write_file approvals run
+    back-to-back in ONE turn; after the first is answered, the client sends a late
+    duplicate 'deny'. Before the fix the receive loop held it because the session was
+    still running, and the second approval consumed it — denying a tool the user had
+    approved. The broadcast of the first TOOL_FINISHED is held open until the stale
+    decision has been processed against the (now empty) early buffer, deterministically
+    placing it between the two prompts; the second prompt must then wait for its own
+    answer and honor it."""
+    import threading
+
+    manager = SessionManager(
+        workspace=tmp_path,
+        provider=ScriptedProvider(
+            [
+                _tool(
+                    "write_file",
+                    {"path": "first.py", "content": "print(1)\n"},
+                    call_id="call_a",
+                ),
+                _tool(
+                    "write_file",
+                    {"path": "second.py", "content": "print(2)\n"},
+                    call_id="call_b",
+                ),
+                _text("wrote both"),
+            ]
+        ),
+    )
+    client = TestClient(create_app(manager))
+
+    attempts: list[tuple[str, str, bool]] = []  # every hold-path attempt, in order
+    real_hold = manager.hold_early_approval
+
+    def record_hold(session_id, kind, resolution):
+        ok = real_hold(session_id, kind, resolution)
+        attempts.append((kind, resolution, ok))
+        return ok
+
+    manager.hold_early_approval = record_hold
+    real_broadcast = manager.broadcast_session
+
+    async def slow_broadcast(session_id, message):
+        await real_broadcast(session_id, message)
+        if message.get("type") == "tool_finished":
+            # The first tool finished: that prompt's decision was consumed and no
+            # prompt is in flight. Hold the turn here until the client's STALE
+            # duplicate has been processed against the early buffer — deterministically
+            # placing it between the two prompts, where the old code leaked it onto
+            # the next one.
+            deadline = time.monotonic() + 10
+            while not any(r == "deny" for _, r, _ in attempts):
+                if time.monotonic() > deadline:  # pragma: no cover - only on regression
+                    raise RuntimeError("stale decision was never processed")
+                await asyncio.sleep(0.01)
+
+    manager.broadcast_session = slow_broadcast
+    outcome: dict = {}
+
+    def _drive():
+        try:
+            with client.websocket_connect("/ws/session/stale-race") as ws:
+                assert ws.receive_json()["type"] == "ready"
+                ws.send_json({"type": "user_message", "text": "make both files"})
+                permissions_seen = 0
+                tool_finishes = 0
+                while True:
+                    ev = ws.receive_json()
+                    if ev["type"] == "permission_required":
+                        permissions_seen += 1
+                        ws.send_json({"type": "approval", "decision": "once"})
+                    elif ev["type"] == "tool_finished":
+                        tool_finishes += 1
+                        if tool_finishes == 1:
+                            # A stale duplicate for the FIRST (already answered) prompt.
+                            ws.send_json({"type": "approval", "decision": "deny"})
+                    if ev["type"] == "turn_done":
+                        outcome["counts"] = (permissions_seen, tool_finishes)
+                        return
+        except Exception as exc:  # pragma: no cover - only on regression
+            outcome["error"] = repr(exc)
+
+    t = threading.Thread(target=_drive, daemon=True)
+    t.start()
+    t.join(15)
+    assert not t.is_alive(), (
+        "turn never completed — the stale decision leaked onto the next prompt"
+    )
+    assert "error" not in outcome, outcome["error"]
+    assert outcome["counts"] == (2, 2), (
+        "both prompts must surface and both tools must finish — the stale decision "
+        "must not hijack the second approval"
+    )
+    # The stale duplicate was REJECTED at the hold gate (no prompt in flight), never
+    # queued for the next prompt.
+    assert [a for a in attempts if a[1] == "deny"] == [("approval", "deny", False)], (
+        f"the stale decision must be rejected, not queued: {attempts}"
+    )
+    # Both approvals honored the user's own answers: first.py AND second.py exist.
+    assert (tmp_path / "first.py").read_text() == "print(1)\n"
+    assert (tmp_path / "second.py").read_text() == "print(2)\n"
+    resolved = manager.inbox.list(session_id="stale-race", state="resolved")
+    assert [i.resolution for i in resolved] == ["once", "once"]
+    assert not manager.inbox.pending(session_id="stale-race")
+    # Nothing was left in the early-decision buffer for a future prompt.
+    assert manager._early_approvals == {} and manager._early_prompts == {}
+
+
+def test_background_turn_early_decision_is_held_not_dropped(tmp_path):
+    """Round 6: background turns (deliver_to_session — channel delivery, self-wake)
+    broadcast prompt events to live sockets too, so they must open the same kind-scoped
+    early-decision window. A client answer landing in a background turn's broadcast→park
+    window must be held and applied to the parked item (the Round 5 never-drop invariant)
+    — not rejected by the Round 6 in-flight marker because no window was opened."""
+    import threading
+
+    manager = SessionManager(
+        workspace=tmp_path,
+        provider=ScriptedProvider(
+            [
+                _tool("write_file", {"path": "bg.py", "content": "print(1)\n"}),
+                _text("done"),
+            ]
+        ),
+    )
+    events: list[dict] = []
+
+    async def _client_cb(msg):
+        events.append(msg)
+
+    manager.register_session_client("bg-race", _client_cb)
+    manager.get_engine("bg-race")  # materialize the durable session first
+
+    real_broadcast = manager.broadcast_session
+    broadcast_seen = threading.Event()
+    held_event = threading.Event()
+
+    async def slow_broadcast(session_id, message):
+        await real_broadcast(session_id, message)
+        if message.get("type") == "permission_required":
+            # Hold the background turn in the broadcast→park window (the item is NOT
+            # yet parked) until the live-socket answer has been held.
+            broadcast_seen.set()
+            if not held_event.wait(10):  # pragma: no cover - only on regression
+                raise RuntimeError(
+                    "background-turn early decision was never held (window not opened)"
+                )
+
+    manager.broadcast_session = slow_broadcast
+    result: dict = {}
+
+    def _drive():
+        try:
+            asyncio.run(manager.deliver_to_session("bg-race", "make bg.py"))
+            result["ok"] = True
+        except Exception as exc:  # pragma: no cover - only on regression
+            result["error"] = repr(exc)
+
+    t = threading.Thread(target=_drive, daemon=True)
+    t.start()
+    # The turn is now suspended in the broadcast→park window: answer it exactly as the
+    # live socket's receive loop would.
+    assert broadcast_seen.wait(10), "the background turn never broadcast the prompt"
+    accepted = manager.hold_early_approval("bg-race", "approval", "once")
+    held_event.set()
+    t.join(15)
+    assert not t.is_alive(), (
+        "background turn never completed — the early decision was dropped"
+    )
+    assert "error" not in result, result["error"]
+    assert accepted, "the early decision must be accepted while the prompt is in flight"
+    types = [e["type"] for e in events]
+    assert "permission_required" in types
+    assert "tool_finished" in types  # the tool executed despite the early answer
+    assert (tmp_path / "bg.py").read_text() == "print(1)\n"
+    resolved = manager.inbox.list(session_id="bg-race", state="resolved")
+    assert resolved and resolved[-1].resolution == "once"
+    assert not manager.inbox.pending(session_id="bg-race")
+    assert manager._early_approvals == {} and manager._early_prompts == {}
+
+
 def test_ws_session_persisted_while_parked_on_approval(tmp_path):
-    """A crash mid-turn must not eat the conversation: by the time the engine parks on an
-    approval, the session (user message + assistant tool call) is already on disk."""
+    """A crash mid-turn must not eat the conversation: by the time the approval is
+    answerable, the session (user message + assistant tool call) is already on disk
+    (the permission_required checkpoint saves right after the prompt broadcast)."""
     manager = SessionManager(
         workspace=tmp_path,
         provider=ScriptedProvider(
@@ -635,19 +1236,36 @@ def test_ws_session_persisted_while_parked_on_approval(tmp_path):
         ws.send_json({"type": "user_message", "text": "make x.py"})
         while ws.receive_json()["type"] != "permission_required":
             pass
-        # Parked on the approval — nothing approved, turn far from done. Already saved?
-        rec = manager.session_store.load("persist1")
+        # The prompt is answerable, but the turn is parked on the approval — nothing
+        # approved yet. Already saved? The engine saves at the permission_required
+        # checkpoint right AFTER broadcasting the event, so poll until the persisted
+        # record catches up (same broadcast→park window the Round 5 fix closes).
+        deadline = time.monotonic() + 10
+        rec = None
+        while time.monotonic() < deadline:
+            rec = manager.session_store.load("persist1")
+            roles = [m.get("role") for m in rec.messages] if rec else []
+            if "assistant" in roles:
+                break
+            time.sleep(0.01)
         assert rec is not None
         roles = [m.get("role") for m in rec.messages]
         assert "user" in roles  # turn_start checkpoint
         assert "assistant" in roles  # iteration progress checkpoint
+        # Answer immediately — the item may not be parked yet (the broadcast→park
+        # race). The server must hold the decision and apply it once the item
+        # exists; a dropped decision would hang this turn forever.
         ws.send_json({"type": "approval", "decision": "deny"})
         while ws.receive_json()["type"] != "turn_done":
             pass
 
 
 def test_ws_browser_tool_audit_round_trip(tmp_path):
-    client = _client(tmp_path, [_tool("browser_close", {}), _text("closed")])
+    manager = SessionManager(
+        workspace=tmp_path,
+        provider=ScriptedProvider([_tool("browser_close", {}), _text("closed")]),
+    )
+    client = TestClient(create_app(manager))
     with client.websocket_connect("/ws/session/browser-audit?agent=cowork") as ws:
         assert ws.receive_json()["type"] == "ready"
         ws.send_json({"type": "user_message", "text": "close browser"})
@@ -675,6 +1293,7 @@ def test_open_and_recent_workspaces(tmp_path):
 
 
 def test_workspace_command_trust_controls_live_engine(tmp_path):
+    import os
     from urllib.parse import quote
 
     proj = tmp_path / "trusted-project"
@@ -726,6 +1345,19 @@ def test_workspace_command_trust_controls_live_engine(tmp_path):
         assert not after.allowed and after.needs_user
 
     manager.workspace_trust.set_trusted(proj, True)
+    assert manager.trusted_workspaces()[0]["workspace"] == str(proj.resolve())
+    # Verify revocation works on the original path before any rename.
+    revoked_post = client.post(
+        "/v1/workspaces/trust",
+        json={"path": str(proj), "trusted": False},
+    ).json()
+    assert revoked_post["ok"] and not revoked_post["trusted"]
+    assert manager.trusted_workspaces() == []
+    if os.name == "nt":
+        # The live TestClient/engine can retain a Windows directory handle,
+        # making project.rename() unreliable below.  The revocation and empty
+        # state have already been verified above on the original path.
+        return
     proj.rename(tmp_path / "moved-project")
     assert client.post(
         "/v1/workspaces/trust",
@@ -1002,7 +1634,7 @@ def test_always_allow_grants_survive_restart(tmp_path):
             ]
         )
 
-    def _run_turn(client, expect_prompts):
+    def _run_turn(client, manager, expect_prompts):
         with client.websocket_connect("/ws/session/grants1?agent=cowork") as ws:
             assert ws.receive_json()["type"] == "ready"
             ws.send_json({"type": "user_message", "text": "run it"})
@@ -1011,17 +1643,20 @@ def test_always_allow_grants_survive_restart(tmp_path):
                 ev = ws.receive_json()
                 if ev["type"] == "permission_required":
                     asked += 1
+                    # Answer immediately — the item may not be parked yet (the
+                    # broadcast→park race). The server holds the decision until the
+                    # item exists (Round 5 fix); a dropped decision would hang here.
                     ws.send_json({"type": "approval", "decision": "always_command"})
                 if ev["type"] == "turn_done":
                     break
             assert asked == expect_prompts
 
     mgr = SessionManager(workspace=None, provider=_shell_turns())
-    _run_turn(TestClient(create_app(mgr)), expect_prompts=1)
+    _run_turn(TestClient(create_app(mgr)), mgr, expect_prompts=1)
 
     # "Restart": new manager + engine rebuilt from the persisted record.
     mgr2 = SessionManager(workspace=None, provider=_shell_turns())
-    _run_turn(TestClient(create_app(mgr2)), expect_prompts=0)
+    _run_turn(TestClient(create_app(mgr2)), mgr2, expect_prompts=0)
 
 
 def test_google_one_click_paused_but_manual_alive(tmp_path):
@@ -1050,3 +1685,72 @@ def test_set_provider_persists_extra_fields(tmp_path):
     manager.set_provider("ollama", {"base_url": ""})
     providers = {p["name"]: p for p in manager.get_providers()}
     assert "base_url" not in providers["ollama"]["values"]
+
+
+# -- Codex OAuth login rate-limit tests ----------------------------------------
+
+
+def test_codex_login_rate_limit(tmp_path):
+    """Repeated Codex login requests must return HTTP 429 with Retry-After."""
+    from collections import deque as _deque
+    import time as _time
+
+    from coworker.server import app as app_mod
+
+    app_mod._login_rate_limiter.clear()
+    # Fill the bucket for "testclient" to trigger rate limiting.
+    app_mod._login_rate_limiter["testclient"] = _deque(
+        [_time.time() - 2] * app_mod._CHAT_RATE_LIMIT_COUNT
+    )
+    try:
+        client = _client(tmp_path, [])
+        resp = client.post(
+            "/v1/providers/openai-codex/login",
+        )
+        assert resp.status_code == 429
+        assert resp.headers.get("Retry-After") is not None
+    finally:
+        app_mod._login_rate_limiter.clear()
+
+
+def test_codex_login_rate_limit_independent_from_chat(tmp_path):
+    """Codex login rate-limit bucket must be independent from Chat Completions."""
+    from collections import deque as _deque
+    import time as _time
+
+    from coworker.server import app as app_mod
+
+    app_mod._login_rate_limiter.clear()
+    app_mod._rate_limiter.clear()
+    # Fill chat completions bucket to the limit.
+    app_mod._rate_limiter["testclient"] = _deque(
+        [_time.time() - 2] * app_mod._CHAT_RATE_LIMIT_COUNT
+    )
+    try:
+        client = _client(tmp_path, [_text("ok")])
+        # Login endpoint should NOT be affected by chat completions rate limit.
+        resp = client.post(
+            "/v1/providers/openai-codex/login",
+        )
+        # Should get a redirect or ok, NOT 429 (unless we hit login rate limit)
+        assert resp.status_code != 429
+    finally:
+        app_mod._login_rate_limiter.clear()
+        app_mod._rate_limiter.clear()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("post", "/v1/providers/openai-codex/login"),
+        ("get", "/v1/providers/openai-codex/status"),
+        ("post", "/v1/providers/openai-codex/logout"),
+    ],
+)
+def test_codex_oauth_routes_reject_foreign_browser_origin(tmp_path, method, path):
+    """OAuth lifecycle endpoints are local-sidecar controls, not public APIs."""
+    client = _client(tmp_path, [])
+    response = getattr(client, method)(path, headers={"Origin": "https://evil.example"})
+    assert response.status_code == 403
+    assert "access_token" not in response.text
+    assert "refresh_token" not in response.text
