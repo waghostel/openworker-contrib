@@ -62,8 +62,12 @@ def _restrict_to_user(path: Path, *, is_dir: bool) -> None:
     POSIX expresses this with mode bits (0700 dir / 0600 file). Windows has no such bits —
     `os.chmod` there only toggles the read-only flag, so a 0600 chmod is a silent no-op and
     the file inherits broad ACLs (SYSTEM, Administrators, …). Use an ACL instead: strip
-    inherited entries and grant the current user alone. Best-effort on Windows so a transient
-    icacls failure never blocks saving a key."""
+    inherited entries and grant the current user alone.
+
+    On Windows a failed or rejected icacls invocation raises ``OSError`` — a file whose
+    protection could not be enforced must not silently stay broadly accessible. Callers that
+    genuinely tolerate a wide-open parent directory (best-effort dirs) catch ``OSError``
+    around the directory call; the *file* call is deliberately not best-effort."""
     if _IS_WINDOWS:
         user = os.environ.get("USERNAME")
         if not user:
@@ -77,13 +81,22 @@ def _restrict_to_user(path: Path, *, is_dir: bool) -> None:
         # empty DACL → sqlite3 "unable to open database file", crashing the server on launch.
         grant = f"{account}:(OI)(CI)F" if is_dir else f"{account}:F"
         try:
-            subprocess.run(
+            result = subprocess.run(
                 ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
                 capture_output=True,
                 check=False,
             )
         except OSError:
-            pass
+            raise OSError(
+                f"icacls could not be invoked to restrict {path}"
+            ) from None
+        if result.returncode != 0:
+            stderr = result.stderr.decode(errors="replace").strip()
+            stdout = result.stdout.decode(errors="replace").strip()
+            raise OSError(
+                f"icacls failed to restrict {path} to the current user "
+                f"(exit {result.returncode}): {stderr or stdout}"
+            )
         return
     os.chmod(path, 0o700 if is_dir else 0o600)
 
@@ -97,9 +110,16 @@ def write_private_text(path: str | Path, content: str) -> Path:
     except OSError:
         pass
     tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    _restrict_to_user(tmp, is_dir=False)
-    os.replace(tmp, target)
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        _restrict_to_user(tmp, is_dir=False)
+        os.replace(tmp, target)
+    finally:
+        # A failed ACL enforcement (or any failure before the atomic rename) must
+        # not leave the plaintext temp file behind — remove it on every exit path.
+        # After a successful os.replace the tmp path no longer exists, so the
+        # unlink is a no-op there.
+        tmp.unlink(missing_ok=True)
     return target
 
 
@@ -188,6 +208,11 @@ class SecretStore:
         except OSError:
             pass
         tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(store, indent=2), encoding="utf-8")
-        _restrict_to_user(tmp, is_dir=False)
-        os.replace(tmp, self.path)
+        try:
+            tmp.write_text(json.dumps(store, indent=2), encoding="utf-8")
+            _restrict_to_user(tmp, is_dir=False)
+            os.replace(tmp, self.path)
+        finally:
+            # Same guarantee as write_private_text: a failed ACL enforcement must
+            # not leave the plaintext secret temp file behind.
+            tmp.unlink(missing_ok=True)
