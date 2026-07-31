@@ -290,12 +290,22 @@ class TurnEngine:
                     if tc.get("id") in answered:
                         continue
                     fn = tc.get("function") or {}
-                    try:
-                        args = json.loads(fn.get("arguments") or "{}")
-                    except Exception:
+                    parsed_error: Optional[str] = tc.get("parsed_error")
+                    if parsed_error:
                         args = {}
+                    else:
+                        try:
+                            args = json.loads(fn.get("arguments") or "{}")
+                        except Exception:
+                            args = {}
+                            parsed_error = f"Invalid JSON arguments: {fn.get('arguments', '')}"
                     out.append(
-                        ToolCall(id=tc.get("id"), name=fn.get("name"), arguments=args)
+                        ToolCall(
+                            id=tc.get("id"),
+                            name=fn.get("name"),
+                            arguments=args,
+                            parsed_error=parsed_error,
+                        )
                     )
                 return out
         return []
@@ -582,6 +592,52 @@ class TurnEngine:
                 # Stopped: every remaining call still gets an answer (no orphans).
                 yield self._interrupted_tool(tool_call)
                 continue
+
+            # If the provider detected malformed JSON arguments, skip the call
+            # and report the parse error instead of executing with garbage.
+            if tool_call.parsed_error:
+                self.messages.append(
+                    _tool_error_message(
+                        tool_call, f"malformed JSON arguments: {tool_call.parsed_error}"
+                    )
+                )
+                self._audit(
+                    tool_call, stage="finished", status="error",
+                    reason=f"malformed arguments: {tool_call.parsed_error}",
+                )
+                yield Event(
+                    EventType.TOOL_FINISHED,
+                    {
+                        "name": tool_call.name,
+                        "status": "error",
+                        "reason": f"malformed JSON arguments: {tool_call.parsed_error}",
+                    },
+                )
+                continue
+
+            # Non-dict JSON values (null, [], 1) are valid JSON but violate the
+            # ``ToolCall.arguments: dict`` contract — treat as parse errors.
+            if not isinstance(tool_call.arguments, dict):
+                self.messages.append(
+                    _tool_error_message(
+                        tool_call,
+                        f"invalid arguments type: expected object, got {type(tool_call.arguments).__name__}",
+                    )
+                )
+                self._audit(
+                    tool_call, stage="finished", status="error",
+                    reason=f"non-dict arguments: {type(tool_call.arguments).__name__}",
+                )
+                yield Event(
+                    EventType.TOOL_FINISHED,
+                    {
+                        "name": tool_call.name,
+                        "status": "error",
+                        "reason": "invalid arguments type",
+                    },
+                )
+                continue
+
             yield Event(
                 EventType.TOOL_PROPOSED,
                 {"name": tool_call.name, "arguments": tool_call.arguments},
@@ -1149,7 +1205,11 @@ def _assistant_message(turn: AssistantTurn, model: Optional[str] = None) -> dict
             {
                 "id": tc.id,
                 "type": "function",
-                "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                "function": {
+                    "name": tc.name,
+                    "arguments": json.dumps(tc.arguments),
+                },
+                **({"parsed_error": tc.parsed_error} if tc.parsed_error else {}),
             }
             for tc in turn.tool_calls
         ]

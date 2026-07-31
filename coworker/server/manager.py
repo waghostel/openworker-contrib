@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,7 +26,13 @@ from ..connections import (
     SessionConnectionStore,
     effective as effective_connections,
 )
-from ..inbox import InboxStore, args_preview
+from ..inbox import (
+    KIND_APPROVAL,
+    KIND_DIRECTORY,
+    KIND_PLAN,
+    InboxStore,
+    args_preview,
+)
 from ..inbox_routing import InboxRouting
 from ..personas import PersonaRegistry
 from ..personas.registry import set_registry as set_persona_registry
@@ -87,6 +94,42 @@ from ..skills import SkillLoader
 _SCOPES = {s.value for s in Scope}
 
 logger = logging.getLogger("coworker.manager")
+
+
+@dataclass
+class _EarlyPrompt:
+    """A prompt the engine broadcast but the approver has not parked yet (the
+    broadcast→park race window). Carries the prompt's identity: its inbox kind and a
+    per-session monotonic generation, so a buffered decision can be matched to the
+    exact prompt it belongs to."""
+
+    kind: str  # inbox kind: KIND_APPROVAL / KIND_DIRECTORY / KIND_PLAN
+    generation: int
+
+
+@dataclass
+class _EarlyDecision:
+    """A client decision held during the broadcast→park window, tagged with the prompt
+    identity it answered (kind + generation). First-write-wins: only the first decision
+    per window is stored; duplicates are rejected at hold time."""
+
+    kind: str
+    generation: int
+    resolution: str
+
+
+# Engine prompt event → the inbox prompt kind it pre-broadcasts. The engine yields these
+# events BEFORE calling the approver, which opens the broadcast→park race window; every
+# path that broadcasts engine events to live sockets (ws run_turn, background turns via
+# deliver_to_session) opens the corresponding early-decision window with
+# begin_early_prompt. Questions are absent on purpose: ask_user parks the item BEFORE
+# surfacing it, so a question response with no parked item is always stray and must
+# never be held.
+_PROMPT_KIND_BY_EVENT = {
+    "permission_required": KIND_APPROVAL,
+    "directory_requested": KIND_DIRECTORY,
+    "plan_proposed": KIND_PLAN,
+}
 
 
 def _grants_of(engine) -> dict[str, Any]:
@@ -189,6 +232,22 @@ class SessionManager:
         # Inbox (cross-session human-attention queue), routing (named inboxes + Slack/Telegram
         # bindings), the Unattended toggle, and self-wake records.
         self.inbox = InboxStore(base / "inbox.json")
+        # Round 6 early-prompt state: the engine broadcasts a prompt event
+        # (permission_required / directory_requested / plan_proposed) *before* the ws
+        # approver parks the item, so a fast client can answer in that window.
+        #   _early_prompts:     session_id → the prompt currently broadcast-but-unparked
+        #                       (its kind + a per-session generation = prompt identity);
+        #   _early_approvals:   session_id → the FIRST decision held for that window
+        #                       (first-write-wins; duplicates/strays are rejected);
+        #   _early_generation:  per-session monotonic prompt sequence number.
+        # A decision is only held while its kind's prompt is actually in flight, and is
+        # applied only to that exact prompt (kind + generation) — so a stale/late/
+        # duplicate response can neither clobber the live prompt nor leak into the next
+        # one. The window is closed by apply_early_approval (item parked) or
+        # clear_early_approval (turn ended / session deleted).
+        self._early_prompts: dict[str, _EarlyPrompt] = {}
+        self._early_approvals: dict[str, _EarlyDecision] = {}
+        self._early_generation: dict[str, int] = {}
         self.inbox_routing = InboxRouting(base / "inbox_routing.json")
         self.unattended = UnattendedRegistry(base / "unattended.json")
         self.wakes = WakeStore(base / "wakes.json")
@@ -751,6 +810,9 @@ class SessionManager:
                 multi=bool(args.get("multi", False)),
                 tool_call_id=tool_call_id,
             )
+            # A live socket may have answered in the broadcast→park window: apply the
+            # held decision now so wait() below returns instead of hanging (Round 5).
+            self.apply_early_approval(session_id, item)
             if (
                 item.state != "pending"
             ):  # durable resume re-raised an already-answered prompt
@@ -776,6 +838,9 @@ class SessionManager:
                 tool_call_id=getattr(request, "tool_call_id", None),
                 data=self.approval_prompt_data(session_id, request),
             )
+            # A live socket may have answered in the broadcast→park window: apply the
+            # held decision now so wait() below returns instead of hanging (Round 5).
+            self.apply_early_approval(session_id, item)
             if item.state == "pending":
                 self.persist_session(session_id)
                 await self.mirror_inbox_item(item)
@@ -797,6 +862,9 @@ class SessionManager:
                 },
                 tool_call_id=tool_call_id,
             )
+            # A live socket may have answered in the broadcast→park window: apply the
+            # held decision now so wait() below returns instead of hanging (Round 5).
+            self.apply_early_approval(session_id, item)
             if item.state == "pending":
                 self.persist_session(session_id)
                 await self.mirror_inbox_item(item)
@@ -826,6 +894,9 @@ class SessionManager:
                 inbox=self.inbox_routing.route_for(session_id, agent),
                 tool_call_id=tool_call_id,
             )
+            # A live socket may have answered in the broadcast→park window: apply the
+            # held decision now so wait() below returns instead of hanging (Round 5).
+            self.apply_early_approval(session_id, item)
             if item.state == "pending":
                 self.persist_session(session_id)
                 await self.mirror_inbox_item(item)
@@ -844,6 +915,71 @@ class SessionManager:
         engine = self._engines.get(session_id)
         if engine is not None:
             self.save(session_id, engine)
+
+    # -- early-prompt decisions (broadcast→park race, Round 5 + Round 6 hardening) ---
+    def begin_early_prompt(self, session_id: str, kind: str) -> None:
+        """Open the broadcast→park window for ONE prompt, giving it an identity
+        (kind + generation). Called by the turn driver right BEFORE broadcasting the
+        prompt event (permission_required / directory_requested / plan_proposed) and
+        before the engine parks the item. While this marker is set, a matching client
+        decision can be held; it is consumed (and the window closed) by
+        apply_early_approval the moment the item is parked."""
+        gen = self._early_generation.get(session_id, 0) + 1
+        self._early_generation[session_id] = gen
+        self._early_prompts[session_id] = _EarlyPrompt(kind=kind, generation=gen)
+
+    def hold_early_approval(
+        self, session_id: str, kind: str, resolution: str
+    ) -> bool:
+        """Hold a live-socket decision that arrived BEFORE the engine parked the prompt
+        item — the engine broadcasts the prompt event *before* the ws approver adds the
+        item, so a fast client can answer in that window. Never drop the decision: the
+        approver applies it the moment the item exists (see apply_early_approval),
+        otherwise the turn would hang forever waiting for an answer nobody can give.
+
+        Round 6 hardening: the hold is accepted ONLY while a prompt of this exact kind
+        is actually in flight (a stray response with no live prompt broadcast — or a
+        stale response for an earlier prompt — is rejected and never queued for a
+        future prompt), and only the FIRST decision per window is kept (first-write-
+        wins: duplicates are idempotent no-ops). Returns True when the decision was
+        accepted."""
+        prompt = self._early_prompts.get(session_id)
+        if prompt is None or prompt.kind != kind:
+            return False
+        if session_id in self._early_approvals:
+            return False
+        self._early_approvals[session_id] = _EarlyDecision(
+            kind=kind, generation=prompt.generation, resolution=resolution
+        )
+        return True
+
+    def apply_early_approval(self, session_id: str, item) -> bool:
+        """After a prompt item is parked, apply any decision that arrived before it was
+        queryable (the broadcast→park race). The held decision is applied ONLY when it
+        belongs to this exact prompt (same kind + same generation) — so a late/stale
+        decision for an earlier prompt can never resolve the item now being parked.
+        The window is closed either way so a leftover hold can't leak forward. Returns
+        True when the item was resolved from the buffer."""
+        prompt = self._early_prompts.pop(session_id, None)
+        decision = self._early_approvals.pop(session_id, None)
+        if (
+            decision is not None
+            and prompt is not None
+            and item is not None
+            and item.state == "pending"
+            and decision.kind == prompt.kind
+            and decision.kind == item.kind
+            and decision.generation == prompt.generation
+        ):
+            self.inbox.resolve(item.id, decision.resolution)
+            return True
+        return False
+
+    def clear_early_approval(self, session_id: str) -> None:
+        """Drop an open window and any held decision (the turn ended, was interrupted,
+        or the session was deleted) so neither can leak onto a later prompt."""
+        self._early_prompts.pop(session_id, None)
+        self._early_approvals.pop(session_id, None)
 
     async def resolve_inbox(self, item_id: str, resolution: str) -> bool:
         """Resolve an Inbox item from any surface (REST / Slack button / channel reply). If the
@@ -1430,7 +1566,12 @@ class SessionManager:
         out: list[dict[str, Any]] = []
         for d in provider_descriptors():
             profile = self.secrets.get(f"provider:{d.name}") or {}
-            if d.needs_key:
+            if d.name == "openai-codex":
+                configured = self._provider_configured(d.name)
+                from ..providers.codex_auth import status as codex_status_fn
+                codex_st = codex_status_fn(self.secrets)
+                codex_st_status = codex_st.get("status", "signed_out")
+            elif d.needs_key:
                 if d.name in ("opencode", "opencode_go"):
                     configured = self._provider_configured(d.name)
                 else:
@@ -1447,8 +1588,10 @@ class SessionManager:
             out.append(
                 {
                     **d.to_dict(),
+                    "oauth": d.name == "openai-codex",
                     "configured": configured,
                     "values": values,
+                    "codex_status": codex_st_status if d.name == "openai-codex" else None,
                     "suggested_models": self._suggested_models(d.name),
                     # Key hygiene for the Settings pane: when the key was saved (date, stamped
                     # by set_provider) and when the provider last served a completion (epoch,
@@ -1633,10 +1776,14 @@ class SessionManager:
         """Forget a provider's stored config (Settings ▸ Models "Remove key"). The whole
         `provider:<name>` profile goes — key, endpoint, key_set_at — so the provider reads
         as never configured. Curated models stay; they just gray out until a new key.
-        For OpenCode providers, removes the sibling's stored key too (shared OPENCODE_API_KEY)."""
+        For OpenCode providers, removes the sibling's stored key too (shared OPENCODE_API_KEY).
+        For Codex OAuth, also clears the OAuth tokens."""
         d = get_descriptor(name)
         if d is None:
             return {"ok": False, "error": f"unknown provider: {name}"}
+        if name == "openai-codex":
+            from ..providers.codex_auth import logout as codex_logout
+            codex_logout(self.secrets)
         self.secrets.delete(f"provider:{name}")
         self._refresh_provider(name)
         if name == "opencode":
@@ -1671,6 +1818,12 @@ class SessionManager:
         d = get_descriptor(name)
         if d is None:
             return {"ok": False, "error": f"unknown provider: {name}"}
+        if name == "openai-codex":
+            from ..providers.codex_auth import status as codex_status
+            st = codex_status(self.secrets)
+            if not st.get("signed_in"):
+                return {"ok": False, "error": "Not signed in to ChatGPT/Codex OAuth."}
+            return {"ok": True}
         fields = fields or {}
         profile = self.secrets.get(f"provider:{name}") or {}
         merged = {}
@@ -1710,6 +1863,9 @@ class SessionManager:
         d = get_descriptor(name)
         if d is None:
             return False
+        if name == "openai-codex":
+            from ..providers.codex_auth import status as codex_status
+            return codex_status(self.secrets).get("signed_in", False)
         if not d.needs_key:
             return True  # keyless (Ollama)
         profile = self.secrets.get(f"provider:{name}") or {}
@@ -2749,6 +2905,9 @@ class SessionManager:
                 tool_call_id=getattr(request, "tool_call_id", None),
                 data=self.approval_prompt_data(session_id, request),
             )
+            # A live socket may have answered in the broadcast→park window: apply the
+            # held decision now so wait() below returns instead of hanging (Round 5).
+            self.apply_early_approval(session_id, item)
             if item.state == "pending":
                 self.persist_session(session_id)
                 await self.mirror_inbox_item(item)
@@ -2953,8 +3112,17 @@ class SessionManager:
         if not self.try_mark_running(session_id):
             engine.queue_steering(message, source)
             return
+        # No held decision may cross a turn boundary (Round 5 race fix hygiene).
+        self.clear_early_approval(session_id)
         try:
             async for event in engine.run(message, source=source):
+                # Round 6: open the early-decision window BEFORE broadcasting a prompt
+                # event — a live socket viewing this background turn can answer in the
+                # broadcast→park window, and its decision must be holdable (kind +
+                # generation scoped) rather than dropped or leaked onto a later prompt.
+                prompt_kind = _PROMPT_KIND_BY_EVENT.get(event.type.value)
+                if prompt_kind is not None:
+                    self.begin_early_prompt(session_id, prompt_kind)
                 # Stream every event to any socket viewing this session, so a background turn
                 # (channel delivery, self-wake, durable resume) is seen live — not just on reselect.
                 await self.broadcast_session(
@@ -2979,6 +3147,7 @@ class SessionManager:
             )
         finally:
             self.mark_idle(session_id)
+            self.clear_early_approval(session_id)
             await self.broadcast_session(session_id, {"type": "turn_done", "data": {}})
 
     # -- channel subscriptions (inbound messaging) ------------------------------
@@ -3772,6 +3941,8 @@ class SessionManager:
         # ...and closes its pending Inbox items — an orphaned approval/question can never be
         # meaningfully answered (owner call, 2026-07-03).
         self.inbox.resolve_session(session_id)
+        # ...and drops any held-but-unparked decision (Round 5 race buffer hygiene).
+        self.clear_early_approval(session_id)
         # ...and its scratch dir. STRICTLY scoped: only a directory inside scratch_base is
         # removed — a real project folder the user picked is never touched.
         if ok and record and record.workspace:
@@ -3790,8 +3961,11 @@ class SessionManager:
         return {"ok": ok, "session_id": session_id}
 
     # -- provider proxy ---------------------------------------------------------
-    def provider_complete(self, model, messages, tools=None):
-        return self.provider.complete(model=model, messages=messages, tools=tools)
+    def provider_complete(self, model, messages, tools=None, **settings):
+        return self.provider.complete(model=model, messages=messages, tools=tools, **settings)
+
+    def provider_stream(self, model, messages, tools=None, **settings):
+        return self.provider.stream(model=model, messages=messages, tools=tools, **settings)
 
     def _refresh_provider(self, name: Optional[str] = None) -> None:
         """Drop the router's cached client(s) so the next turn rebuilds with fresh config.

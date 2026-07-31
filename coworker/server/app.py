@@ -12,15 +12,16 @@ import json
 import os
 import re
 import secrets
+import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Iterator, Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 # Origins allowed to talk to the local sidecar. It binds to 127.0.0.1, but a page in the
 # user's own browser can still reach loopback — so without an origin gate, any website they
@@ -50,6 +51,16 @@ _WS_RATE_LIMIT_COUNT = 30
 _WS_RATE_LIMIT_WINDOW_SECONDS = 10.0
 _MAX_MESSAGE_TEXT_CHARS = 200_000
 _MAX_ATTACHMENTS_BYTES = 15_000_000  # leaves JSON overhead below the 16 MiB frame cap
+
+# Chat Completions facade: body size limit and per-IP rate limiting.
+_CHAT_COMPLETIONS_MAX_BODY_BYTES = 1_048_576  # 1 MB
+_CHAT_RATE_LIMIT_COUNT = 60
+_CHAT_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_rate_limiter: dict[str, deque] = {}  # IP -> deque[float] timestamps
+_login_rate_limiter: dict[str, deque] = {}  # IP -> deque[float] timestamps (login endpoint)
+
+# Centralised whitelist of request parameters forwarded to the provider.
+_CHAT_COMPLETIONS_FORWARD_PARAMS = frozenset({"temperature", "top_p", "max_tokens", "tool_choice"})
 
 
 def _json_value_size(value: Any) -> int:
@@ -156,10 +167,18 @@ from ..attachments import (
     build_user_content,
 )
 from ..engine import ApprovalOutcome
-from ..inbox import VIS_INBOX, VIS_INLINE, args_preview
+from ..inbox import (
+    KIND_APPROVAL,
+    KIND_DIRECTORY,
+    KIND_PLAN,
+    KIND_QUESTION,
+    VIS_INBOX,
+    VIS_INLINE,
+    args_preview,
+)
 from ..permissions import Mode
 from ..providers import AssistantTurn
-from .manager import SessionManager
+from .manager import SessionManager, _PROMPT_KIND_BY_EVENT
 
 
 def create_app(manager: SessionManager) -> FastAPI:
@@ -185,6 +204,7 @@ def create_app(manager: SessionManager) -> FastAPI:
         "/auth/callback",
         "/mcp/oauth/callback",
         "/oauth/callback",
+        "/codex/callback",
     }
 
     def _request_authenticated(request: Request) -> bool:
@@ -649,11 +669,99 @@ def create_app(manager: SessionManager) -> FastAPI:
         )
 
     @app.post("/v1/chat/completions")
-    def chat_completions(body: dict) -> dict[str, Any]:
+    async def chat_completions(request: Request, body: dict) -> Any:
+        """OpenAI-compatible Chat Completions facade.
+
+        This is a compatibility facade that proxies requests to the
+        underlying model provider.  It does **not** execute the OpenWorker
+        tool loop — tool calls in the response must be handled by the
+        caller (submit a second request with the tool results).
+
+        By default this endpoint is restricted to localhost.  Set
+        ``COWORKER_CHAT_COMPLETIONS_HOST=*`` to allow all origins
+        (development / testing).
+        """
+        # ── Fix 1: localhost-only check (override via env var) ──────────────
+        host = request.client.host if request.client else ""
+        if os.environ.get("COWORKER_CHAT_COMPLETIONS_HOST", "") != "*":
+            if host not in ("127.0.0.1", "::1", "localhost"):
+                return JSONResponse(
+                    {
+                        "error": {
+                            "message": "Only localhost is allowed to access this endpoint",
+                            "type": "forbidden",
+                            "code": 403,
+                        }
+                    },
+                    status_code=403,
+                )
+
+        # ── Fix 3: simple in-memory rate limiting (sliding window) ──────────
+        now = time.time()
+        bucket = _rate_limiter.get(host)
+        if bucket is None:
+            bucket = deque()
+            _rate_limiter[host] = bucket
+        while bucket and now - bucket[0] > _CHAT_RATE_LIMIT_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= _CHAT_RATE_LIMIT_COUNT:
+            retry_after = int(
+                _CHAT_RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])
+            ) + 1
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded. Try again later.",
+                        "type": "rate_limit_exceeded",
+                        "code": 429,
+                    }
+                },
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+
+        # Clean up stale IPs that have been inactive for 2+ windows.
+        stale = now - 2 * _CHAT_RATE_LIMIT_WINDOW_SECONDS
+        for ip, timestamps in list(_rate_limiter.items()):
+            if not timestamps or timestamps[-1] < stale:
+                del _rate_limiter[ip]
+
         model = body.get("model", manager.model)
-        turn = manager.provider_complete(
-            model, body.get("messages", []), body.get("tools")
-        )
+        stream = bool(body.get("stream", False))
+        provider_kwargs = {k: body[k] for k in _CHAT_COMPLETIONS_FORWARD_PARAMS if k in body}
+        if stream:
+            return StreamingResponse(
+                _openai_stream(manager, model, body),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        # ── Fix 4: non-streaming error → OpenAI-format JSON ────────────────
+        try:
+            turn = manager.provider_complete(
+                model,
+                body.get("messages", []),
+                body.get("tools"),
+                **provider_kwargs,
+            )
+        except Exception:
+            logger = __import__("logging").getLogger("coworker.app")
+            logger.exception("Chat completions error")
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": "Internal server error",
+                        "type": "server_error",
+                        "code": 500,
+                    }
+                },
+                status_code=500,
+            )
         return _openai_response(model, turn)
 
     # -- MCP servers ------------------------------------------------------------
@@ -1320,6 +1428,147 @@ def create_app(manager: SessionManager) -> FastAPI:
             manager.verify_provider, name, (body or {}).get("fields")
         )
 
+    # -- Codex OAuth (ChatGPT / Codex model provider) -------------------------
+
+    CODEX_CALLBACK_PATH = "/codex/callback"
+    _CODEX_PORT_VAR = "COWORKER_PORT"
+
+    @app.post("/v1/providers/openai-codex/login")
+    async def codex_login(request: Request) -> Any:
+        """Start Codex OAuth PKCE login. The sidecar opens the system browser."""
+        if not _origin_allowed(request.headers.get("origin")):
+            return JSONResponse(
+                {"error": {"message": "Origin is not allowed for this local endpoint"}},
+                status_code=403,
+            )
+        # Per-IP rate limiting (separate bucket from chat completions).
+        host = request.client.host if request.client else ""
+        now = time.time()
+        login_bucket = _login_rate_limiter.get(host)
+        if login_bucket is None:
+            login_bucket = deque()
+            _login_rate_limiter[host] = login_bucket
+        while login_bucket and now - login_bucket[0] > _CHAT_RATE_LIMIT_WINDOW_SECONDS:
+            login_bucket.popleft()
+        if len(login_bucket) >= _CHAT_RATE_LIMIT_COUNT:
+            retry_after = int(
+                _CHAT_RATE_LIMIT_WINDOW_SECONDS - (now - login_bucket[0])
+            ) + 1
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded. Try again later.",
+                        "type": "rate_limit_exceeded",
+                        "code": 429,
+                    }
+                },
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+        login_bucket.append(now)
+
+        # Clean up stale IPs that have been inactive for 2+ windows.
+        stale = now - 2 * _CHAT_RATE_LIMIT_WINDOW_SECONDS
+        for ip, timestamps in list(_login_rate_limiter.items()):
+            if not timestamps or timestamps[-1] < stale:
+                del _login_rate_limiter[ip]
+
+        import webbrowser
+
+        from ..providers.codex_auth import begin_login
+
+        port = os.environ.get(_CODEX_PORT_VAR) or manager._prefs.get("port", "8765")
+        redirect_uri = f"http://127.0.0.1:{port}{CODEX_CALLBACK_PATH}"
+        out = begin_login(redirect_uri=redirect_uri)
+        webbrowser.open(out["authorize_url"])
+        return {"ok": True, "authorize_url": out["authorize_url"]}
+
+    @app.get(CODEX_CALLBACK_PATH)
+    async def codex_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+        """Loopback callback for Codex OAuth. Browser-facing styled page."""
+        from fastapi.responses import HTMLResponse
+
+        if not _origin_allowed(request.headers.get("origin")):
+            return HTMLResponse(
+                _browser_page(
+                    "Forbidden",
+                    "Origin is not allowed for this local endpoint",
+                    ok=False,
+                    error="origin_not_allowed",
+                ),
+                status_code=403,
+            )
+
+        if error:
+            return HTMLResponse(
+                _browser_page(
+                    "Sign-in failed",
+                    "Codex OAuth reported an error. Return to OpenWorker and try again.",
+                    ok=False,
+                    error=error,
+                ),
+                status_code=400,
+            )
+        if not code or not state:
+            return HTMLResponse(
+                _browser_page(
+                    "Nothing waiting for this sign-in",
+                    "The sign-in may have timed out. Return to OpenWorker and start it again.",
+                    ok=False,
+                ),
+                status_code=400,
+            )
+
+        from ..providers.codex_auth import complete_login
+
+        port = os.environ.get(_CODEX_PORT_VAR) or manager._prefs.get("port", "8765")
+        redirect_uri = f"http://127.0.0.1:{port}{CODEX_CALLBACK_PATH}"
+        result = await asyncio.to_thread(
+            lambda: complete_login(manager.secrets, code, state, redirect_uri=redirect_uri)
+        )
+        if not result.get("ok"):
+            return HTMLResponse(
+                _browser_page(
+                    "Sign-in failed",
+                    "Codex OAuth token exchange failed. Return to OpenWorker and try again.",
+                    ok=False,
+                    error=result.get("error", ""),
+                ),
+                status_code=400,
+            )
+        return HTMLResponse(
+            _browser_page(
+                "Signed in",
+                "You're signed in to ChatGPT/Codex. You can close this tab and return to OpenWorker.",
+            )
+        )
+
+    @app.get("/v1/providers/openai-codex/status")
+    def codex_provider_status(request: Request) -> Any:
+        """Codex OAuth status: signed_in, status, account, expired, expires_at.
+        Status values: signed_in, expired, refresh_failed, signed_out.
+        No secrets returned."""
+        if not _origin_allowed(request.headers.get("origin")):
+            return JSONResponse(
+                {"error": {"message": "Origin is not allowed for this local endpoint"}},
+                status_code=403,
+            )
+        from ..providers.codex_auth import status as codex_status
+
+        return codex_status(manager.secrets)
+
+    @app.post("/v1/providers/openai-codex/logout")
+    def codex_provider_logout(request: Request) -> Any:
+        """Clear Codex OAuth tokens."""
+        if not _origin_allowed(request.headers.get("origin")):
+            return JSONResponse(
+                {"error": {"message": "Origin is not allowed for this local endpoint"}},
+                status_code=403,
+            )
+        from ..providers.codex_auth import logout as codex_logout
+
+        return codex_logout(manager.secrets)
+
     # -- settings (model API key) -----------------------------------------------
     @app.get("/v1/settings")
     def settings_get() -> dict[str, Any]:
@@ -1526,6 +1775,11 @@ def create_app(manager: SessionManager) -> FastAPI:
                 data=manager.approval_prompt_data(session_id, _request),
                 tool_call_id=getattr(_request, "tool_call_id", None),
             )
+            # A fast client may have answered in the broadcast→park window (the engine
+            # emitted PERMISSION_REQUIRED before this item existed) — apply the held
+            # decision now so wait() below returns at once instead of hanging the turn
+            # (Round 5 race fix).
+            manager.apply_early_approval(session_id, item)
             if (
                 item.state == "pending"
             ):  # freshly raised (not a durable-resume re-raise)
@@ -1551,6 +1805,8 @@ def create_app(manager: SessionManager) -> FastAPI:
                 multi=bool(args.get("multi", False)),
                 tool_call_id=tool_call_id,
             )
+            # A fast client may have answered in the broadcast→park window (Round 5).
+            manager.apply_early_approval(session_id, item)
             if item.state == "pending":
                 manager.persist_session(session_id)
                 if item.visibility == VIS_INBOX:
@@ -1584,6 +1840,8 @@ def create_app(manager: SessionManager) -> FastAPI:
                 },
                 tool_call_id=tool_call_id,
             )
+            # A fast client may have answered in the broadcast→park window (Round 5).
+            manager.apply_early_approval(session_id, item)
             if item.state == "pending":
                 manager.persist_session(session_id)
                 if item.visibility == VIS_INBOX:
@@ -1629,6 +1887,8 @@ def create_app(manager: SessionManager) -> FastAPI:
                 visibility=_visibility(),
                 tool_call_id=tool_call_id,
             )
+            # A fast client may have answered in the broadcast→park window (Round 5).
+            manager.apply_early_approval(session_id, item)
             if item.state == "pending":
                 manager.persist_session(session_id)
                 if item.visibility == VIS_INBOX:
@@ -1661,12 +1921,24 @@ def create_app(manager: SessionManager) -> FastAPI:
                 {"type": "model_changed", "data": {"model": model, "text": notice}},
             )
 
-        def _resolve_pending(resolution: str) -> None:
-            # Live WS responses resolve THE session's single pending prompt (one at a time, since the
-            # agent blocks). Reconnect / Inbox resolve by id via REST instead.
-            pend = manager.inbox.pending(session_id)
+        def _resolve_pending(kind: str, resolution: str) -> None:
+            # Live WS responses resolve THE session's pending prompt OF THE SAME KIND
+            # (one at a time, since the agent blocks). A response whose kind doesn't
+            # match any pending item is never applied to a different kind of prompt.
+            # Reconnect / Inbox resolve by id via REST instead.
+            pend = [i for i in manager.inbox.pending(session_id) if i.kind == kind]
             if pend:
                 manager.inbox.resolve(pend[0].id, resolution)
+                return
+            # The engine broadcasts the prompt event *before* the ws approver parks the
+            # prompt item, so a fast client can answer in that window — against an empty
+            # pending list. Never drop the decision (a dropped decision hangs the turn
+            # forever): hold it and let the approver apply it the moment the item exists
+            # (Round 5 race fix). Round 6 hardening: the hold is scoped to the prompt
+            # identity (kind + generation) and first-write-wins — a stray answer with no
+            # matching prompt broadcast in flight, or a stale/late/duplicate decision,
+            # is rejected here and never queued for a future prompt.
+            manager.hold_early_approval(session_id, kind, resolution)
 
         workspace = ws.query_params.get("workspace")
         mcp_tools = await manager.prepare_mcp_tools(
@@ -1732,9 +2004,20 @@ def create_app(manager: SessionManager) -> FastAPI:
         async def run_turn(content, *, retry: bool = False) -> None:
             # The receive loop atomically claims this session before scheduling the task.
             # Keeping the claim outside prevents two back-to-back frames from both starting.
+            # No held decision may cross a turn boundary (Round 5 race-buffer hygiene).
+            manager.clear_early_approval(session_id)
             try:
                 events = engine.retry() if retry else engine.run(content)
                 async for event in events:
+                    # Round 6: open the early-decision window BEFORE broadcasting a
+                    # prompt event. The engine broadcasts the prompt *before* the ws
+                    # approver parks the item, so a client answering in that window
+                    # needs a matching in-flight marker (kind + generation) to hold its
+                    # decision — without it, stray/stale/duplicate responses can't be
+                    # queued and leak onto a later prompt.
+                    prompt_kind = _PROMPT_KIND_BY_EVENT.get(event.type.value)
+                    if prompt_kind is not None:
+                        manager.begin_early_prompt(session_id, prompt_kind)
                     # Broadcast to every socket viewing this session (this socket included — it's a
                     # registered client), so a second view of the same session stays in sync too.
                     await manager.broadcast_session(
@@ -1743,6 +2026,7 @@ def create_app(manager: SessionManager) -> FastAPI:
                     if event.type.value in _CHECKPOINTS:
                         manager.save(session_id, engine)
             finally:
+                manager.clear_early_approval(session_id)
                 manager.mark_idle(session_id)
                 manager.save(session_id, engine)
                 await manager.broadcast_session(
@@ -1795,29 +2079,33 @@ def create_app(manager: SessionManager) -> FastAPI:
                     await reject_input("Invalid WebSocket message: missing string type.")
                     continue
                 if kind == "approval":
-                    _resolve_pending(message.get("decision", "deny"))
+                    _resolve_pending(KIND_APPROVAL, message.get("decision", "deny"))
                 elif kind == "directory_response":
                     _resolve_pending(
+                        KIND_DIRECTORY,
                         json.dumps(
                             {
                                 "granted": bool(message.get("granted")),
                                 "path": message.get("path", ""),
                                 "writable": bool(message.get("writable", False)),
                             }
-                        )
+                        ),
                     )
                 elif kind == "plan_response":
                     _resolve_pending(
+                        KIND_PLAN,
                         json.dumps(
                             {
                                 "approved": bool(message.get("approved")),
                                 "mode": message.get("mode", "interactive"),
                                 "feedback": message.get("feedback", ""),
                             }
-                        )
+                        ),
                     )
                 elif kind == "question_response":
-                    _resolve_pending(str(message.get("answer", "")))
+                    _resolve_pending(
+                        KIND_QUESTION, str(message.get("answer", ""))
+                    )
                 elif kind == "interrupt":
                     engine.request_interrupt()
                 elif kind == "retry":
@@ -1950,6 +2238,82 @@ def create_app(manager: SessionManager) -> FastAPI:
         finally:
             manager.unregister_event_client(ws.send_json)
 
+    # ── ASGI middleware: body size check BEFORE JSON parsing ──────────────
+    # This MUST sit outside BaseHTTPMiddleware so the body is read before
+    # Starlette's ``_CachedRequest`` wrapping, which would otherwise consume
+    # the stream before the handler can parse it.
+
+    class _BodySizeLimitMiddleware:
+        """ASGI middleware rejecting oversized /v1/chat/completions bodies.
+
+        Reads all body chunks at the ASGI level and returns 413 before any
+        JSON parsing or handler dispatch occurs.  On success the cached body
+        is replayed to the next app via a custom ``receive`` callable.
+        """
+
+        def __init__(self, app):
+            self.app = app
+            self.max_size = _CHAT_COMPLETIONS_MAX_BODY_BYTES
+            self.path = "/v1/chat/completions"
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http" or scope.get("path") != self.path:
+                await self.app(scope, receive, send)
+                return
+
+            # Read the full body, counting bytes.
+            body_size = 0
+            chunks: list[bytes] = []
+            more_body = True
+            while more_body:
+                message = await receive()
+                if message["type"] == "http.request":
+                    chunk = message.get("body", b"") or b""
+                    body_size += len(chunk)
+                    more_body = message.get("more_body", False)
+                    if body_size > self.max_size:
+                        # Drain any remaining chunks.
+                        while more_body:
+                            msg = await receive()
+                            more_body = msg.get("more_body", False)
+                        # Send 413 response directly.
+                        body_bytes = json.dumps({
+                            "error": {
+                                "message": "Request body too large",
+                                "type": "payload_too_large",
+                                "code": 413,
+                            }
+                        }).encode()
+                        await send({
+                            "type": "http.response.start",
+                            "status": 413,
+                            "headers": [(b"content-type", b"application/json")],
+                        })
+                        await send({
+                            "type": "http.response.body",
+                            "body": body_bytes,
+                        })
+                        return
+                    chunks.append(chunk)
+                elif message["type"] == "http.disconnect":
+                    return
+
+            body_bytes = b"".join(chunks)
+            body_delivered = False
+
+            async def cached_receive():
+                nonlocal body_delivered
+                if not body_delivered:
+                    body_delivered = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                return await receive()
+
+            await self.app(scope, cached_receive, send)
+
+    # Wrap the app's ASGI entry point so the body-size check runs first.
+    # Use ``add_middleware`` which properly builds the middleware stack first.
+    app.add_middleware(_BodySizeLimitMiddleware)
+
     return app
 
 
@@ -1969,11 +2333,19 @@ def _openai_response(model: str, turn: AssistantTurn) -> dict[str, Any]:
             {
                 "id": tc.id,
                 "type": "function",
-                "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                "function": {
+                    "name": tc.name,
+                    "arguments": tc.raw_arguments if tc.parsed_error else json.dumps(tc.arguments),
+                },
             }
             for tc in turn.tool_calls
         ]
-    return {
+    # Set finish_reason: if tool_calls are present and no explicit reason, use "tool_calls".
+    if turn.tool_calls and not turn.finish_reason:
+        finish_reason = "tool_calls"
+    else:
+        finish_reason = turn.finish_reason or "stop"
+    resp: dict[str, Any] = {
         "id": "chatcmpl-" + uuid.uuid4().hex[:12],
         "object": "chat.completion",
         "model": model,
@@ -1981,7 +2353,182 @@ def _openai_response(model: str, turn: AssistantTurn) -> dict[str, Any]:
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": turn.finish_reason or "stop",
+                "finish_reason": finish_reason,
             }
         ],
     }
+    # Forward usage info if available from the provider.
+    usage = turn.extras.get("usage")
+    if usage:
+        resp["usage"] = usage
+    return resp
+
+
+def _sse_chunk(data: dict, *, is_end: bool = False) -> str:
+    """Format a data dict as an SSE ``data:`` line, optionally followed by ``[DONE]``."""
+    lines = [f"data: {json.dumps(data)}"]
+    if is_end:
+        lines.append("data: [DONE]")
+    return "\n\n".join(lines) + "\n\n"
+
+
+def _openai_stream(
+    manager: SessionManager, model: str, body: dict
+) -> Iterator[str]:
+    """Stream an OpenAI-compatible ``chat.completions`` response as SSE events.
+
+    Yields ``chat.completion.chunk`` events and always terminates with ``[DONE]``.
+    Forwards common request parameters (temperature, top_p, max_tokens, tool_choice)
+    to the provider.  Handles client disconnect cleanup via GeneratorExit.
+    """
+    chat_id = "chatcmpl-" + uuid.uuid4().hex[:12]
+    created = int(__import__("time").time())
+
+    provider_kwargs = {k: body[k] for k in _CHAT_COMPLETIONS_FORWARD_PARAMS if k in body}
+
+    tool_call_indices: dict[str, int] = {}
+    next_tool_index = 0
+    # Track streaming tool-call state for proper delta chunk structure.
+    # call_id → {"name": str, "arguments": str, "index": int, "emitted_name": bool}
+    tool_stream_state: dict[str, dict[str, Any]] = {}
+    has_tool_calls = False
+    finish_reason: str | None = None
+
+    try:
+        for chunk in manager.provider_stream(
+            model, body.get("messages", []), body.get("tools"), **provider_kwargs
+        ):
+            delta: dict[str, Any] = {"role": "assistant", "content": ""}
+            tc_deltas: list[dict[str, Any]] | None = None
+
+            if chunk.text_delta:
+                delta["content"] = chunk.text_delta
+
+            if chunk.turn and chunk.turn.tool_calls:
+                has_tool_calls = True
+                tc_deltas = []
+                for tc in chunk.turn.tool_calls:
+                    # Index assignment.
+                    if tc.id not in tool_call_indices:
+                        tool_call_indices[tc.id] = next_tool_index
+                        next_tool_index += 1
+                    idx = tool_call_indices[tc.id]
+
+                    # Track per-call state for correct delta chunk structure.
+                    # First emission carries id+name, subsequent carry arguments-only.
+                    state = tool_stream_state.setdefault(
+                        tc.id,
+                        {"name": tc.name, "index": idx, "emitted_name": False},
+                    )
+
+                    # Serialize the parsed arguments as a JSON string for the SSE delta.
+                    raw_args = json.dumps(tc.arguments)
+
+                    if not state["emitted_name"]:
+                        # First emission: id + name + arguments.
+                        tc_delta: dict[str, Any] = {
+                            "index": idx,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": raw_args},
+                        }
+                        state["emitted_name"] = True
+                    else:
+                        # Subsequent: arguments-only delta.
+                        tc_delta = {
+                            "index": idx,
+                            "type": "function",
+                            "function": {"arguments": raw_args},
+                        }
+
+                    # If the provider flagged malformed JSON, emit an error chunk
+                    # for this call and set finish_reason to "tool_calls".
+                    if tc.parsed_error:
+                        # Pass through the raw arguments string when JSON parsing failed,
+                        # rather than serializing an empty dict.
+                        err_args = tc.raw_arguments or "{}"
+                        tc_deltas.append({
+                            "index": idx,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": err_args},
+                        })
+                        err_choice: dict[str, Any] = {
+                            "index": 0,
+                            "delta": delta,
+                            "finish_reason": "tool_calls",
+                        }
+                        if tc_deltas:
+                            err_choice["delta"]["tool_calls"] = tc_deltas
+                        yield _sse_chunk({
+                            "id": chat_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [err_choice],
+                        })
+                        continue
+
+                    tc_deltas.append(tc_delta)
+
+            if chunk.turn and chunk.turn.finish_reason:
+                finish_reason = chunk.turn.finish_reason
+
+            choice = {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }
+            if tc_deltas:
+                choice["delta"]["tool_calls"] = tc_deltas
+
+            yield _sse_chunk(
+                {
+                    "id": chat_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [choice],
+                }
+            )
+
+            if finish_reason:
+                yield _sse_chunk({}, is_end=True)
+                return
+
+        # --- stream exhausted: always send a final chunk with finish_reason and [DONE] ---
+        if finish_reason is None:
+            reason = "tool_calls" if has_tool_calls else "stop"
+            yield _sse_chunk(
+                {
+                    "id": chat_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": reason,
+                        }
+                    ],
+                }
+            )
+        yield _sse_chunk({}, is_end=True)
+
+    except GeneratorExit:
+        # Client disconnected mid-stream — cleanup handled by generator frame exit.
+        pass
+    except Exception as exc:
+        logger = __import__("logging").getLogger("coworker.app")
+        logger.error("Chat completions stream error: %s", exc, exc_info=True)
+        # Do NOT expose the raw exception message to the SSE client.
+        yield _sse_chunk(
+            {
+                "error": {
+                    "message": "Internal server error",
+                    "type": "stream_error",
+                }
+            }
+        )
+        yield _sse_chunk({}, is_end=True)

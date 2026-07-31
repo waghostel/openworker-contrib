@@ -19,6 +19,12 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    # When arguments fail to parse as JSON, this holds the raw string so the
+    # engine can detect and surface a clearer error instead of executing junk.
+    parsed_error: Optional[str] = None
+    # The raw arguments string before JSON parsing; set when parsing fails so
+    # the streaming facade can pass through the original value instead of "{}".
+    raw_arguments: str = field(default="", compare=False)
 
 
 @dataclass
