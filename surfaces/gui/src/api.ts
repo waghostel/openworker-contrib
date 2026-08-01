@@ -1883,19 +1883,20 @@ export class Session {
     });
   }
 
-  approve(decision: string) {
-    this.send({ type: "approval", decision });
+  approve(decision: string, promptId: string) {
+    this.send({ type: "approval", decision, prompt_id: promptId });
   }
 
   // Reply to a `request_directory` prompt: grant a folder (with access level) or decline.
-  respondDirectory(granted: boolean, path?: string, writable?: boolean) {
-    this.send({ type: "directory_response", granted, ...(path ? { path } : {}), writable: !!writable });
+  respondDirectory(granted: boolean, promptId: string, path?: string, writable?: boolean) {
+    this.send({ type: "directory_response", prompt_id: promptId, granted, ...(path ? { path } : {}), writable: !!writable });
   }
 
   // Reply to a `propose_plan` prompt: approve (choosing the execution mode) or reject with feedback.
-  respondPlan(approved: boolean, mode?: string, feedback?: string) {
+  respondPlan(approved: boolean, promptId: string, mode?: string, feedback?: string) {
     this.send({
       type: "plan_response",
+      prompt_id: promptId,
       approved,
       ...(mode ? { mode } : {}),
       ...(feedback ? { feedback } : {}),
@@ -1903,8 +1904,8 @@ export class Session {
   }
 
   // Answer a live `ask_user` prompt (attended sessions; unattended ones answer via the Inbox).
-  respondQuestion(answer: string) {
-    this.send({ type: "question_response", answer });
+  respondQuestion(answer: string, promptId: string) {
+    this.send({ type: "question_response", answer, prompt_id: promptId });
   }
 
   interrupt() {

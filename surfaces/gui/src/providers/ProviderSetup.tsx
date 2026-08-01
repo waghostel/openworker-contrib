@@ -533,7 +533,17 @@ export function ProviderForm({
       </div>
       {info?.blurb && <p className="text-[11.5px] text-faint mt-1">{info.blurb}</p>}
 
-<<<<<<< HEAD
+      {(info?.oauth || sel === "openai-codex") ? (
+        <div className="mt-3 space-y-2">
+          {ps.checkingCodexStatus ? <span className="text-[13px] text-faint">Checking status…</span> : (ps.codexStatus?.signed_in || ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed") ? (
+            <>
+              <span className={`block text-[13px] font-medium ${ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed" ? "text-warn" : "text-ok"}`}>{ps.codexStatus?.status === "expired" ? "⚠ Signed in (expired) — will refresh on next use" : ps.codexStatus?.status === "refresh_failed" ? "⚠ Signed in (refresh failed) — sign in again" : <>✓ Signed in{ps.codexStatus.account ? <span className="text-muted font-normal"> as {ps.codexStatus.account}</span> : ""}</>}</span>
+              <button className="px-4 py-2 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong" onClick={() => void ps.handleCodexLogout()} data-testid={`${tp}-codex-signout`}>Sign out</button>
+            </>
+          ) : <button className="px-5 py-2.5 rounded-lg bg-accentSoft text-accent text-[13px] font-semibold disabled:opacity-40" onClick={() => void ps.handleCodexLogin()} disabled={ps.verify.state === "testing"} data-testid={`${tp}-codex-signin`}>{ps.verify.state === "testing" ? "Opening browser…" : "Sign in with OpenAI"}</button>}
+        </div>
+      ) : (
+        <>
       {fieldsAll
         .filter(
           (f) =>
@@ -591,14 +601,14 @@ export function ProviderForm({
                 data-testid={`${tp}-cmd-copy`}
               >
                 {selected.command}
-                <span className="font-sans text-[11px] text-faint">⧉</span>
+                 <span className="font-sans text-[11px] text-faint">⧉</span>
               </button>
             )}
             {methodFields.map((f) => fieldRow(f, false))}
             <div className="mt-3.5 flex items-center justify-between gap-3 border-t border-line pt-3">
               {ps.savedState ? (
                 <span className="text-[11.5px] font-medium text-ok" data-testid={`${tp}-saved-pill`}>
-                  ✓ Tested &amp; saved
+                   ✓ Tested &amp; saved
                 </span>
               ) : (
                 <span className="text-[11.5px] text-faint">Runs one read-only check, then saves.</span>
@@ -609,127 +619,14 @@ export function ProviderForm({
                 disabled={ps.verify.state === "testing"}
                 data-testid={`${tp}-test`}
               >
-                {ps.verify.state === "testing" ? "…" : <>Test &amp; save</>}
+                 {ps.verify.state === "testing" ? "…" : <>Test &amp; save</>}
               </button>
             </div>
           </div>
         </div>
       )}
-=======
-      {/* Codex OAuth UI */}
-      {(info?.oauth || sel === "openai-codex") ? (
-        <div className="mt-3 space-y-2">
-          {(() => {
-            if (ps.checkingCodexStatus) {
-              return <span className="text-[13px] text-faint">Checking status…</span>;
-            }
-            const isCodexSignedIn = ps.codexStatus?.signed_in || ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed";
-            if (isCodexSignedIn) {
-              const expiredLabel = ps.codexStatus?.status === "expired"
-                ? <span className="block text-[13px] text-warn font-medium">⚠ Signed in (expired) — will refresh on next use</span>
-                : ps.codexStatus?.status === "refresh_failed"
-                ? <span className="block text-[13px] text-warn font-medium">⚠ Signed in (refresh failed) — sign in again</span>
-                : <span className="block text-[13px] text-ok font-medium">✓ Signed in{ps.codexStatus.account ? <span className="text-muted font-normal"> as {ps.codexStatus.account}</span> : ""}</span>;
-              return (
-                <>
-                  {expiredLabel}
-                  {ps.codexStatus.expires_at && (
-                    <span className="block text-[11.5px] text-faint">
-                      Expires {new Date(ps.codexStatus.expires_at).toLocaleString()}
-                    </span>
-                  )}
-                  <button
-                    className="px-4 py-2 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong hover:text-warnInk"
-                    onClick={() => void ps.handleCodexLogout()}
-                    data-testid={`${tp}-codex-signout`}
-                  >
-                    Sign out
-                  </button>
-                </>
-              );
-            }
-            if (ps.verify.state === "testing") {
-              return <span className="text-[13px] text-faint">Opening browser…</span>;
-            }
-            return (
-              <button
-                className="px-5 py-2.5 rounded-lg bg-accentSoft text-accent text-[13px] font-semibold hover:brightness-95 disabled:opacity-40"
-                onClick={() => void ps.handleCodexLogin()}
-                disabled={ps.verify.state === "testing"}
-                data-testid={`${tp}-codex-signin`}
-              >
-                Sign in with OpenAI
-              </button>
-            );
-          })()}
-        </div>
-      ) : (
-        /* Standard key / keyless form fields */
-        <>
-          {(info?.fields || []).map((f) => {
-            const keyed = (info?.fields || []).some((x) => x.secret);
-            // A keyed provider's base_url is an expert option — it renders BELOW the key-help
-            // line as its own advanced section (owner nit 2026-07-19), not inside the loop.
-            if (f.key === "base_url" && keyed) return null;
-            const testable =
-              (f.secret && f.key === (info?.fields || []).find((x) => x.secret)?.key) ||
-              (!keyed && f.key === (info?.fields || [])[0]?.key);
-            return (
-              <div key={f.key}>
-                <label className={label}>{f.label}</label>
-                <div className="flex gap-2">
-                  <div className="relative flex-1 min-w-0">
-                    <input
-                      className={input + (ps.savedState && f.secret ? " border-ok pr-32" : " border-line")}
-                      type={f.secret ? "password" : "text"}
-                      placeholder={f.secret && ps.credentialed && !ps.dirty ? "••••••••" : f.placeholder}
-                      value={ps.fields[f.key] || ""}
-                      data-testid={`${tp}-field-${f.key}`}
-                      onChange={(e) => ps.setFieldValue(f.key, e.target.value)}
-                      onBlur={f.secret ? undefined : () => void ps.saveField(f.key)}
-                    />
-                    {ps.fieldSaved === f.key && (
-                      <span
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
-                        data-testid={`${tp}-field-saved-${f.key}`}
-                      >
-                        ✓ Saved
-                      </span>
-                    )}
-                    {/* §39: state lives IN the field — no status lines below. */}
-                    {ps.savedState && f.secret && (
-                      <span
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
-                        data-testid={`${tp}-saved-pill`}
-                      >
-                        ✓ Tested &amp; saved
-                      </span>
-                    )}
-                    {ps.savedState && !f.secret && testable && (
-                      <span
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
-                        data-testid={`${tp}-saved-pill`}
-                      >
-                        ✓ Detected
-                      </span>
-                    )}
-                  </div>
-                  {testable && (
-                    <button
-                      className="px-4 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong shrink-0 disabled:opacity-40"
-                      onClick={() => ps.runTestAndSave()}
-                      disabled={ps.verify.state === "testing" || (f.secret && !ps.secretFilled && !ps.credentialed)}
-                      data-testid={`${tp}-test`}
-                    >
-                      {ps.verify.state === "testing" ? "…" : info?.needs_key ? "Test" : "Detect"}
-                    </button>
-                  )}
-                </div>
-                {f.help && !f.secret && <p className="text-[11.5px] text-faint mt-1">{f.help}</p>}
-              </div>
-            );
-          })}
->>>>>>> f7903ea (feat(gui): add Codex OAuth provider setup UI)
+        </>
+      )}
 
           {info?.needs_key && KEY_HELP[sel] && (
             <p className="text-[11.5px] text-faint mt-2">
@@ -755,51 +652,49 @@ export function ProviderForm({
             </p>
           )}
 
-          {/* Custom endpoint (keyed providers only): a quiet disclosure BELOW the key help,
+          {/* Custom endpoint: a quiet disclosure BELOW the key help,
               with enough separation to read as its own advanced row — no explainer copy
-              (owner calls 2026-07-18 + 2026-07-19). */}
+              (owner calls 2026-07-18 + 2026-07-19). Rendered for any provider that
+              declares a base_url field (including keyless OAuth providers like Codex). */}
           {(() => {
-            const keyed = (info?.fields || []).some((x) => x.secret);
-            const ep = keyed ? (info?.fields || []).find((f) => f.key === "base_url") : undefined;
+            const ep = (info?.fields || []).find((f) => f.key === "base_url");
             if (!ep) return null;
-        if (!ps.showEndpoint)
-          return (
-            <button
-              className="block self-start text-[12.5px] text-muted hover:text-ink mt-4"
-              onClick={() => ps.setShowEndpoint(true)}
-              data-testid={`${tp}-endpoint-link`}
-            >
-              Custom endpoint ⌄
-            </button>
-          );
-        return (
-          <div className="mt-4">
-            <label className={label}>{ep.label}</label>
-            <div className="relative">
-              <input
-                className={input + " border-line"}
-                type="text"
-                placeholder={ep.placeholder}
-                value={ps.fields[ep.key] || ""}
-                data-testid={`${tp}-field-${ep.key}`}
-                onChange={(e) => ps.setFieldValue(ep.key, e.target.value)}
-                onBlur={() => void ps.saveField(ep.key)}
-              />
-              {ps.fieldSaved === ep.key && (
-                <span
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
-                  data-testid={`${tp}-field-saved-${ep.key}`}
+            if (!ps.showEndpoint)
+              return (
+                <button
+                  className="block self-start text-[12.5px] text-muted hover:text-ink mt-4"
+                  onClick={() => ps.setShowEndpoint(true)}
+                  data-testid={`${tp}-endpoint-link`}
                 >
-                  ✓ Saved
-                </span>
-              )}
-            </div>
-            {ep.help && <p className="text-[11.5px] text-faint mt-1">{ep.help}</p>}
-          </div>
-        );
-      })()}
-        </>
-      )}
+                  Custom endpoint ⌄
+                </button>
+              );
+            return (
+              <div className="mt-4">
+                <label className={label}>{ep.label}</label>
+                <div className="relative">
+                  <input
+                    className={input + " border-line"}
+                    type="text"
+                    placeholder={ep.placeholder}
+                    value={ps.fields[ep.key] || ""}
+                    data-testid={`${tp}-field-${ep.key}`}
+                    onChange={(e) => ps.setFieldValue(ep.key, e.target.value)}
+                    onBlur={() => void ps.saveField(ep.key)}
+                  />
+                  {ps.fieldSaved === ep.key && (
+                    <span
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-medium text-ok bg-okSoft rounded-full px-2 py-0.5 pointer-events-none"
+                      data-testid={`${tp}-field-saved-${ep.key}`}
+                    >
+                      ✓ Saved
+                    </span>
+                  )}
+                </div>
+                {ep.help && <p className="text-[11.5px] text-faint mt-1">{ep.help}</p>}
+              </div>
+            );
+          })()}
 
       {/* Error line: fixed height so failures never reflow the form. */}
       <div className="mt-3 min-h-[19px] text-[12.5px]">

@@ -661,6 +661,7 @@ export function App() {
             ...p,
             {
               kind: "approval",
+              promptId: d.prompt_id,
               name: d.name,
               args: d.arguments,
               reason: d.reason,
@@ -673,12 +674,12 @@ export function App() {
           if (unattendedRef.current) break;
           setItems((p) => [
             ...p,
-            { kind: "dirreq", reason: d.reason || "", path: d.path || "", writable: !!d.writable },
+             { kind: "dirreq", promptId: d.prompt_id, reason: d.reason || "", path: d.path || "", writable: !!d.writable },
           ]);
           break;
         case "plan_proposed":
           if (unattendedRef.current) break;
-          setItems((p) => [...p, { kind: "planreq", plan: d.plan || "" }]);
+           setItems((p) => [...p, { kind: "planreq", promptId: d.prompt_id, plan: d.plan || "" }]);
           break;
         case "question_requested":
           // ask_user in an attended session — answered inline (not routed to the Inbox).
@@ -686,6 +687,7 @@ export function App() {
             ...p,
             {
               kind: "question",
+              promptId: d.prompt_id,
               question: d.question || "",
               options: d.options || [],
               allow_text: d.allow_text !== false,
@@ -877,23 +879,27 @@ export function App() {
   const approve = (decision: ApprovalDecision) => {
     setItems((p) => resolveLastApproval(p, decision));
     dropSessionInbox("approval");
-    sessionRef.current?.approve(decision);
+    const item = [...items].reverse().find((i) => i.kind === "approval" && !i.resolved);
+    sessionRef.current?.approve(decision, item && "promptId" in item ? item.promptId : "");
   };
   const respondPlan = (approved: boolean, mode?: string, feedback?: string) => {
     setItems((p) => resolveLastPlan(p, approved ? "approved" : "rejected"));
     dropSessionInbox("plan");
-    sessionRef.current?.respondPlan(approved, mode, feedback);
+    const item = [...items].reverse().find((i) => i.kind === "planreq" && !i.resolved);
+    sessionRef.current?.respondPlan(approved, item && "promptId" in item ? item.promptId : "", mode, feedback);
     if (approved && mode) setMode(mode); // the server flips the live engine to this mode
   };
   const respondDirectory = (granted: boolean, path?: string, writable?: boolean) => {
     setItems((p) => resolveLastDirReq(p, granted ? "granted" : "denied"));
     dropSessionInbox("directory");
-    sessionRef.current?.respondDirectory(granted, path, writable);
+    const item = [...items].reverse().find((i) => i.kind === "dirreq" && !i.resolved);
+    sessionRef.current?.respondDirectory(granted, item && "promptId" in item ? item.promptId : "", path, writable);
   };
   const answerQuestion = (answer: string) => {
     setItems((p) => resolveLastQuestion(p, answer));
     dropSessionInbox("question");
-    sessionRef.current?.respondQuestion(answer);
+    const item = [...items].reverse().find((i) => i.kind === "question" && !i.resolved);
+    sessionRef.current?.respondQuestion(answer, item && "promptId" in item ? item.promptId : "");
   };
   const prefillComposer = (text: string, attachments?: Attachment[]) =>
     setComposerPrefill((p) => ({ text, attachments, nonce: (p?.nonce ?? 0) + 1 }));

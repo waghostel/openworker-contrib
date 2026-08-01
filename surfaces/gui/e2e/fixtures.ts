@@ -182,6 +182,7 @@ const INBOX_ITEMS = [
     session_agent: "cowork",
     session_workspace: "",
     session_exists: true,
+    data: { prompt_id: "e2e-inbox-approval-1" },
   },
   {
     id: "inb-question-1",
@@ -583,6 +584,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
       ws.send(JSON.stringify({ type, data }));
     send("ready");
     let pendingTool = "run_shell"; // which proposal the next approval decision resolves
+    const approvalPromptId = "e2e-approval-1";
     let epicTimer: ReturnType<typeof setInterval> | null = null; // the slow stream, stoppable via interrupt
     let hadTurn = false; // a user_message landed — set_model is now a mid-session switch
     ws.onMessage((raw) => {
@@ -594,6 +596,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
           pendingTool = "run_shell";
           send("tool_proposed", { name: "run_shell", arguments: { command: "ls" } });
           send("permission_required", {
+            prompt_id: approvalPromptId,
             name: "run_shell",
             arguments: { command: "ls" },
             reason: "The coworker wants to run a command.",
@@ -608,7 +611,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
             content: "import json\nimport urllib.request\n\ncompanies = [\"NVDA\", \"AMD\"]\nprint(len(companies))\ndone = True",
           };
           send("tool_proposed", { name: "write_file", arguments: args });
-          send("permission_required", { name: "write_file", arguments: args, reason: "" });
+           send("permission_required", { prompt_id: approvalPromptId, name: "write_file", arguments: args, reason: "" });
           return; // suspended on the approval
         }
         // A one-paragraph digest with NO newlines — the owner-repro shape that once
@@ -623,7 +626,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
               ),
           };
           send("tool_proposed", { name: "send_message", arguments: args });
-          send("permission_required", { name: "send_message", arguments: args, reason: "", category: "messaging" });
+          send("permission_required", { prompt_id: approvalPromptId, name: "send_message", arguments: args, reason: "", category: "messaging" });
           return;
         }
         // Standing scoped approvals (§25): an eligible connector-ish write — the event
@@ -635,6 +638,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
             arguments: { target: "slack:T1/C1", text: "Weekly digest ready" },
           });
           send("permission_required", {
+            prompt_id: approvalPromptId,
             name: "send_message",
             arguments: { target: "slack:T1/C1", text: "Weekly digest ready" },
             reason: "",
@@ -649,6 +653,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
           pendingTool = "create_scheduled_task";
           send("tool_proposed", { name: "create_scheduled_task", arguments: {} });
           send("permission_required", {
+            prompt_id: approvalPromptId,
             name: "create_scheduled_task",
             arguments: {
               title: "Weekly digest",
@@ -739,6 +744,7 @@ export async function mockApi(page: import("@playwright/test").Page) {
         });
         send("turn_done");
       } else if (msg.type === "approval") {
+        if (msg.prompt_id !== approvalPromptId) return;
         if (pendingTool === "run_shell") {
           if (msg.decision === "deny") {
             send("tool_finished", { name: "run_shell", status: "denied" });
