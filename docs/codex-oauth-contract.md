@@ -139,21 +139,30 @@ The provider constructs these input item types from the canonical message histor
 
 ## Configuration Overrides
 
-Only the Responses API base URL is overridable at runtime via environment
-variable. The OAuth constants (auth domain, audience, scopes, client ID, token /
-authorize URLs) are **not** env-gated — changing them requires editing
-`coworker/providers/codex_config.py` (which is the central file the provider and
-auth module both read from).
+All defaults are overridable via environment variables. This lets the provider
+adapt to upstream contract changes or custom endpoints without source edits.
+Changing the OAuth constants requires a process restart; the values are read
+once when `codex_config.py` is imported.
 
-| Env var              | Override                                  |
-|----------------------|-------------------------------------------|
-| `CODEX_API_BASE`     | Override the Responses API base URL (runtime, env-gated) |
-| `CODEX_AUTH_DOMAIN`  | Not env-gated — edit `codex_config.py`    |
+| Env var              | Override                                                                 | Default                                      |
+|----------------------|--------------------------------------------------------------------------|----------------------------------------------|
+| `CODEX_API_BASE`     | Override the Responses API base URL (runtime, env-gated)                 | `https://api.openai.com/v1/responses`        |
+| `CODEX_AUDIENCE`     | OAuth audience / Responses API prefix                                    | `https://api.openai.com/v1`                  |
+| `CODEX_AUTH_DOMAIN`  | OAuth authorize/token domain                                             | `auth.openai.com`                            |
+| `CODEX_SCOPES`       | OAuth scopes requested during PKCE login                                 | `openid profile email offline_access model.request` |
+| `CODEX_CLIENT_ID`    | OAuth client ID                                                          | `coderd`                                     |
+| `CODEX_EXPERIMENTAL` | Mark the provider as experimental in the registry/GUI (`1/true/yes/on`) | `1` (experimental)                            |
+
+`CODEX_API_BASE` and `CODEX_AUDIENCE` both influence the final Responses API
+URL: `CODEX_API_BASE` wins if set, otherwise the endpoint is
+`${CODEX_AUDIENCE}/responses`.
 
 To use a custom endpoint, set `CODEX_API_BASE` to your desired base URL (e.g.
 `https://custom.example.com/v1`) and verify the endpoint is HTTPS.  The hostname
-must match one in the allowlist (settable via the same env var).
+must match one in the allowlist (settable via the same env var).  Setting a
+custom endpoint leaks the OAuth bearer token to that server — only use endpoints
+you fully trust.
 
 ---
 
-*Last updated: 2026-07-31. Central config file: `coworker/providers/codex_config.py`.*
+*Last updated: 2026-08-01. Central config file: `coworker/providers/codex_config.py`.*
