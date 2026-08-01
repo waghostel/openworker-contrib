@@ -39,7 +39,32 @@ const BEDROCK: ProviderInfo = {
   ],
 };
 
-function makePs(fields: Record<string, string>, setFieldValue = vi.fn()): ProviderSetupState {
+const CODEX: ProviderInfo = {
+  name: "openai-codex",
+  title: "ChatGPT / Codex (OAuth)",
+  needs_key: false,
+  oauth: true,
+  configured: false,
+  values: {},
+  suggested_models: ["chatgpt-4o"],
+  recommended_model: "chatgpt-4o",
+  fields: [
+    {
+      key: "base_url",
+      label: "Custom endpoint (optional)",
+      secret: false,
+      required: false,
+      help: "",
+      placeholder: "https://api.openai.com/v1/responses",
+    },
+  ],
+};
+
+function makePs(
+  fields: Record<string, string>,
+  setFieldValue = vi.fn(),
+  overrides: Partial<ProviderSetupState> = {},
+): ProviderSetupState {
   return {
     providers: [BEDROCK],
     ordered: [BEDROCK],
@@ -64,6 +89,11 @@ function makePs(fields: Record<string, string>, setFieldValue = vi.fn()): Provid
     statusFor: () => null,
     saveField: async () => {},
     fieldSaved: null,
+    codexStatus: null,
+    checkingCodexStatus: false,
+    handleCodexLogin: async () => {},
+    handleCodexLogout: async () => {},
+    ...overrides,
   };
 }
 
@@ -92,5 +122,63 @@ describe("ProviderForm auth-method choice", () => {
     render(<ProviderForm ps={makePs({ auth_method: "iam" })} tp="t" />);
     expect(screen.getByTestId("t-field-aws_secret_access_key")).toBeTruthy();
     expect(screen.queryByTestId("t-field-bedrock_api_key")).toBeNull();
+  });
+});
+
+describe("ProviderForm Codex OAuth contract", () => {
+  function codexPs(overrides: Partial<ProviderSetupState> = {}) {
+    return makePs({}, vi.fn(), {
+      providers: [CODEX],
+      ordered: [CODEX],
+      sel: "openai-codex",
+      info: CODEX,
+      codexStatus: null,
+      ...overrides,
+    });
+  }
+
+  it("shows sign-in and never renders an API-key field", () => {
+    const login = vi.fn().mockResolvedValue(undefined);
+    render(<ProviderForm ps={codexPs({ handleCodexLogin: login })} tp="codex" />);
+    expect(screen.getByTestId("codex-codex-signin")).toBeTruthy();
+    expect(screen.queryByTestId("codex-field-api_key")).toBeNull();
+    fireEvent.click(screen.getByTestId("codex-codex-signin"));
+    expect(login).toHaveBeenCalledOnce();
+  });
+
+  it("renders the signed-in account and signs out", () => {
+    const logout = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ProviderForm
+        ps={codexPs({
+          codexStatus: { signed_in: true, status: "signed_in", account: "tester@example.invalid" },
+          handleCodexLogout: logout,
+        })}
+        tp="codex"
+      />,
+    );
+    expect(screen.getByText(/Signed in/)).toBeTruthy();
+    expect(screen.getByText(/tester@example.invalid/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("codex-codex-signout"));
+    expect(logout).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["expired", "will refresh on next use"],
+    ["refresh_failed", "sign in again"],
+  ] as const)("renders recoverable %s status", (status, message) => {
+    render(
+      <ProviderForm
+        ps={codexPs({ codexStatus: { signed_in: true, status, account: "tester@example.invalid" } })}
+        tp="codex"
+      />,
+    );
+    expect(screen.getByText(new RegExp(message))).toBeTruthy();
+    expect(screen.getByTestId("codex-codex-signout")).toBeTruthy();
+  });
+
+  it("keeps the sign-in action disabled while login is pending", () => {
+    render(<ProviderForm ps={codexPs({ verify: { state: "testing" } })} tp="codex" />);
+    expect(screen.getByTestId("codex-codex-signin")).toHaveProperty("disabled", true);
   });
 });

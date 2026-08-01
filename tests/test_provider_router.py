@@ -116,6 +116,16 @@ def test_router_routes_and_strips_prefix(monkeypatch):
     assert state["latest"]["openai"].models == ["gpt-5.5"]
 
 
+def test_router_routes_codex_prefix_to_codex_provider(monkeypatch):
+    state = _patch_build(monkeypatch)
+    router = ProviderRouter(secrets=None)
+
+    turn = router.complete(model="openai-codex:chatgpt-4o", messages=[])
+
+    assert turn.text == "openai-codex"
+    assert state["latest"]["openai-codex"].models == ["chatgpt-4o"]
+
+
 def test_router_caches_and_invalidates(monkeypatch):
     state = _patch_build(monkeypatch)
     router = ProviderRouter(secrets=None)

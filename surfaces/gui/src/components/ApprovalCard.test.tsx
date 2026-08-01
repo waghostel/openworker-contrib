@@ -11,6 +11,7 @@ const RUN_TASK = { id: "task-1", title: "Weekly digest" };
 
 const sendApproval = (extra: Partial<ApprovalItem> = {}): ApprovalItem => ({
   kind: "approval",
+  promptId: "prompt-1",
   name: "send_message",
   args: { target: "slack:T1/C1", text: "digest" },
   reason: "requires approval",

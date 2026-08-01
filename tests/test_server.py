@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -59,6 +60,45 @@ def test_chat_completions_openai_shape(tmp_path, monkeypatch):
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["message"]["content"] == "hello world"
     assert body["choices"][0]["finish_reason"] == "stop"
+
+
+def test_chat_completions_tool_call_json_shape(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    client = _client(tmp_path, [_tool("write_file", {"path": "a.txt"})])
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "openai-codex:chatgpt-4o",
+            "messages": [{"role": "user", "content": "write a file"}],
+            "tools": [{"type": "function", "function": {"name": "write_file"}}],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["tool_calls"][0]["function"] == {
+        "name": "write_file",
+        "arguments": '{"path": "a.txt"}',
+    }
+
+
+def test_chat_completions_stream_sse_shape(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORKER_CHAT_COMPLETIONS_HOST", "*")
+    client = _client(tmp_path, [_text("hello"),])
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "openai-codex:chatgpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert "chat.completion.chunk" in resp.text
+    assert '"content": "hello"' in resp.text
+    assert "data: [DONE]" in resp.text
 
 
 def test_chat_completions_rejects_non_localhost(tmp_path):
@@ -446,11 +486,13 @@ def _drain(ws, on_permission=None):
     and applies it the moment the item exists. Answering this fast must always
     complete the turn."""
     types = []
+    def prompt_id(event):
+        return event.get("prompt_id") or event.get("data", {}).get("prompt_id")
     while True:
         event = ws.receive_json()
         types.append(event["type"])
         if event["type"] == "permission_required" and on_permission:
-            ws.send_json({"type": "approval", "decision": on_permission})
+            ws.send_json({"type": "approval", "prompt_id": prompt_id(event), "decision": on_permission})
         if event["type"] == "turn_done":
             return types
 
@@ -876,12 +918,12 @@ def test_ws_approval_early_decision_is_never_dropped(tmp_path):
     )
     client = TestClient(create_app(manager))
 
-    held: list[tuple[str, str, str]] = []  # (session_id, kind, resolution) via hold path
+    held: list[tuple[str, str, str, str]] = []  # (session_id, kind, prompt_id, resolution)
     real_hold = manager.hold_early_approval
 
-    def record_hold(session_id, kind, resolution):
-        held.append((session_id, kind, resolution))
-        return real_hold(session_id, kind, resolution)
+    def record_hold(session_id, kind, prompt_id, resolution):
+        held.append((session_id, kind, prompt_id, resolution))
+        return real_hold(session_id, kind, prompt_id, resolution)
 
     manager.hold_early_approval = record_hold
     real_broadcast = manager.broadcast_session
@@ -913,7 +955,7 @@ def test_ws_approval_early_decision_is_never_dropped(tmp_path):
                         answered = True
                         # Answer IMMEDIATELY — no waiting for the parked item. Before
                         # the fix this decision was dropped and the turn hung forever.
-                        ws.send_json({"type": "approval", "decision": "once"})
+                        ws.send_json({"type": "approval", "prompt_id": (ev.get("prompt_id") or ev.get("data", {}).get("prompt_id")), "decision": "once"})
                     if ev["type"] == "turn_done":
                         outcome["types"] = types
                         outcome["answered"] = answered
@@ -931,7 +973,7 @@ def test_ws_approval_early_decision_is_never_dropped(tmp_path):
     types = outcome["types"]
 
     assert outcome["answered"], "the test never saw the approval prompt"
-    assert held == [("early-race", "approval", "once")], (
+    assert held == [("early-race", "approval", held[0][2], "once")], (
         "the early decision did not take the hold path — the race was not exercised"
     )
     assert "permission_required" in types
@@ -966,8 +1008,8 @@ def test_ws_approval_early_decision_duplicate_is_first_write_wins(tmp_path):
     attempts: list[tuple[str, str, bool]] = []  # (kind, resolution, accepted)
     real_hold = manager.hold_early_approval
 
-    def record_hold(session_id, kind, resolution):
-        ok = real_hold(session_id, kind, resolution)
+    def record_hold(session_id, kind, prompt_id, resolution):
+        ok = real_hold(session_id, kind, prompt_id, resolution)
         attempts.append((kind, resolution, ok))
         return ok
 
@@ -1000,8 +1042,8 @@ def test_ws_approval_early_decision_duplicate_is_first_write_wins(tmp_path):
                     if ev["type"] == "permission_required" and not answered:
                         answered = True
                         # Two answers back-to-back, both BEFORE the item exists.
-                        ws.send_json({"type": "approval", "decision": "once"})
-                        ws.send_json({"type": "approval", "decision": "deny"})
+                        ws.send_json({"type": "approval", "prompt_id": (ev.get("prompt_id") or ev.get("data", {}).get("prompt_id")), "decision": "once"})
+                        ws.send_json({"type": "approval", "prompt_id": (ev.get("prompt_id") or ev.get("data", {}).get("prompt_id")), "decision": "deny"})
                     if ev["type"] == "turn_done":
                         outcome["types"] = types
                         outcome["answered"] = answered
@@ -1073,8 +1115,8 @@ def test_ws_stale_early_decision_does_not_leak_into_next_prompt(tmp_path):
     attempts: list[tuple[str, str, bool]] = []  # every hold-path attempt, in order
     real_hold = manager.hold_early_approval
 
-    def record_hold(session_id, kind, resolution):
-        ok = real_hold(session_id, kind, resolution)
+    def record_hold(session_id, kind, prompt_id, resolution):
+        ok = real_hold(session_id, kind, prompt_id, resolution)
         attempts.append((kind, resolution, ok))
         return ok
 
@@ -1105,16 +1147,20 @@ def test_ws_stale_early_decision_does_not_leak_into_next_prompt(tmp_path):
                 ws.send_json({"type": "user_message", "text": "make both files"})
                 permissions_seen = 0
                 tool_finishes = 0
+                prompt_a_id = None
                 while True:
                     ev = ws.receive_json()
                     if ev["type"] == "permission_required":
                         permissions_seen += 1
-                        ws.send_json({"type": "approval", "decision": "once"})
+                        prompt_id = ev.get("prompt_id") or ev.get("data", {}).get("prompt_id")
+                        if permissions_seen == 1:
+                            prompt_a_id = prompt_id
+                        ws.send_json({"type": "approval", "prompt_id": prompt_id, "decision": "once"})
                     elif ev["type"] == "tool_finished":
                         tool_finishes += 1
                         if tool_finishes == 1:
                             # A stale duplicate for the FIRST (already answered) prompt.
-                            ws.send_json({"type": "approval", "decision": "deny"})
+                            ws.send_json({"type": "approval", "prompt_id": prompt_a_id, "decision": "deny"})
                     if ev["type"] == "turn_done":
                         outcome["counts"] = (permissions_seen, tool_finishes)
                         return
@@ -1202,7 +1248,7 @@ def test_background_turn_early_decision_is_held_not_dropped(tmp_path):
     # The turn is now suspended in the broadcast→park window: answer it exactly as the
     # live socket's receive loop would.
     assert broadcast_seen.wait(10), "the background turn never broadcast the prompt"
-    accepted = manager.hold_early_approval("bg-race", "approval", "once")
+    accepted = manager.hold_early_approval("bg-race", "approval", (events[-1].get("prompt_id") or events[-1].get("data", {}).get("prompt_id")), "once")
     held_event.set()
     t.join(15)
     assert not t.is_alive(), (
@@ -1234,8 +1280,10 @@ def test_ws_session_persisted_while_parked_on_approval(tmp_path):
     with client.websocket_connect("/ws/session/persist1") as ws:
         assert ws.receive_json()["type"] == "ready"
         ws.send_json({"type": "user_message", "text": "make x.py"})
-        while ws.receive_json()["type"] != "permission_required":
-            pass
+        while True:
+            prompt = ws.receive_json()
+            if prompt["type"] == "permission_required":
+                break
         # The prompt is answerable, but the turn is parked on the approval — nothing
         # approved yet. Already saved? The engine saves at the permission_required
         # checkpoint right AFTER broadcasting the event, so poll until the persisted
@@ -1255,7 +1303,7 @@ def test_ws_session_persisted_while_parked_on_approval(tmp_path):
         # Answer immediately — the item may not be parked yet (the broadcast→park
         # race). The server must hold the decision and apply it once the item
         # exists; a dropped decision would hang this turn forever.
-        ws.send_json({"type": "approval", "decision": "deny"})
+        ws.send_json({"type": "approval", "prompt_id": (prompt.get("prompt_id") or prompt.get("data", {}).get("prompt_id")), "decision": "deny"})
         while ws.receive_json()["type"] != "turn_done":
             pass
 
@@ -1646,7 +1694,7 @@ def test_always_allow_grants_survive_restart(tmp_path):
                     # Answer immediately — the item may not be parked yet (the
                     # broadcast→park race). The server holds the decision until the
                     # item exists (Round 5 fix); a dropped decision would hang here.
-                    ws.send_json({"type": "approval", "decision": "always_command"})
+                    ws.send_json({"type": "approval", "prompt_id": (ev.get("prompt_id") or ev.get("data", {}).get("prompt_id")), "decision": "always_command"})
                 if ev["type"] == "turn_done":
                     break
             assert asked == expect_prompts
@@ -1729,11 +1777,10 @@ def test_codex_login_rate_limit_independent_from_chat(tmp_path):
     try:
         client = _client(tmp_path, [_text("ok")])
         # Login endpoint should NOT be affected by chat completions rate limit.
-        resp = client.post(
-            "/v1/providers/openai-codex/login",
-        )
-        # Should get a redirect or ok, NOT 429 (unless we hit login rate limit)
-        assert resp.status_code != 429
+        with patch("webbrowser.open", return_value=True):
+            resp = client.post("/v1/providers/openai-codex/login")
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
     finally:
         app_mod._login_rate_limiter.clear()
         app_mod._rate_limiter.clear()
@@ -1754,3 +1801,127 @@ def test_codex_oauth_routes_reject_foreign_browser_origin(tmp_path, method, path
     assert response.status_code == 403
     assert "access_token" not in response.text
     assert "refresh_token" not in response.text
+
+
+def test_codex_login_route_starts_pkce_flow_and_opens_browser(tmp_path):
+    from coworker.providers.codex_auth import _pending_logins
+    from coworker.server import app as app_mod
+
+    app_mod._login_rate_limiter.clear()
+    _pending_logins.clear()
+    try:
+        client = _client(tmp_path, [])
+        with patch("webbrowser.open", return_value=True) as open_browser:
+            response = client.post(
+                "/v1/providers/openai-codex/login",
+                headers={"Origin": "http://localhost:5173"},
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is True
+        assert body["authorize_url"].startswith("https://auth.openai.com/authorize?")
+        open_browser.assert_called_once_with(body["authorize_url"])
+        assert len(_pending_logins) == 1
+    finally:
+        _pending_logins.clear()
+        app_mod._login_rate_limiter.clear()
+
+
+def test_codex_callback_rejects_missing_or_unknown_state(tmp_path):
+    client = _client(tmp_path, [])
+    missing = client.get(
+        "/codex/callback",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    unknown = client.get(
+        "/codex/callback?code=code&state=unknown",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert missing.status_code == 400
+    assert unknown.status_code == 400
+    assert "sign-in" in missing.text.lower()
+    assert "access-secret" not in unknown.text
+    assert "refresh-secret" not in unknown.text
+
+
+def test_codex_callback_provider_error_does_not_exchange_code(tmp_path):
+    client = _client(tmp_path, [])
+    with patch("coworker.providers.codex_auth.complete_login") as complete:
+        response = client.get(
+            "/codex/callback?error=access_denied&state=state",
+            headers={"Origin": "http://localhost:5173"},
+        )
+    assert response.status_code == 400
+    complete.assert_not_called()
+    assert "access-secret" not in response.text
+    assert "refresh-secret" not in response.text
+
+
+def test_codex_callback_exchanges_code_and_consumes_state(tmp_path):
+    from coworker.providers.codex_auth import _pending_logins
+
+    client = _client(tmp_path, [])
+    _pending_logins["route-state"] = {
+        "verifier": "verifier",
+        "created": time.time(),
+        "redirect_uri": "http://127.0.0.1:8765/codex/callback",
+    }
+    try:
+        with patch(
+            "coworker.providers.codex_auth.complete_login",
+            return_value={"ok": True},
+        ) as complete:
+            response = client.get(
+                "/codex/callback?code=auth-code&state=route-state",
+                headers={"Origin": "http://localhost:5173"},
+            )
+        assert response.status_code == 200
+        assert "signed in" in response.text.lower()
+        complete.assert_called_once()
+        assert complete.call_args.args[1:3] == ("auth-code", "route-state")
+    finally:
+        _pending_logins.clear()
+
+
+def test_codex_status_redacts_profile_secrets_and_logout_isolated(tmp_path):
+    from coworker.providers.codex_auth import CODEX_PROFILE, status
+
+    manager = SessionManager(workspace=tmp_path, provider=ScriptedProvider([]))
+    manager.secrets.put(
+        CODEX_PROFILE,
+        {
+            "access_token": "access-secret",
+            "refresh_token": "refresh-secret",
+            "account": "tester@example.invalid",
+            "expires": time.time() + 3600,
+        },
+    )
+    assert manager.set_provider("openai", {"api_key": "ordinary-openai-secret"})["ok"]
+    client = TestClient(create_app(manager))
+
+    status_response = client.get(
+        "/v1/providers/openai-codex/status",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert status_response.status_code == 200
+    status_body = status_response.json()
+    assert status_body == {
+        "signed_in": True,
+        "status": "signed_in",
+        "account": "tester@example.invalid",
+        "expired": False,
+        "expires_at": status_body["expires_at"],
+    }
+    assert "access_token" not in status_response.text
+    assert "refresh_token" not in status_response.text
+    assert "access-secret" not in status_response.text
+    assert manager.secrets.get("provider:openai")["api_key"] == "ordinary-openai-secret"
+
+    logout = client.post(
+        "/v1/providers/openai-codex/logout",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert logout.status_code == 200
+    assert manager.secrets.get(CODEX_PROFILE) is None
+    assert manager.secrets.get("provider:openai")["api_key"] == "ordinary-openai-secret"
+    assert status(manager.secrets)["status"] == "signed_out"

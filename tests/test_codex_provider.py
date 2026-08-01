@@ -2047,6 +2047,44 @@ def test_provider_stream_text():
     assert any(c.turn is not None for c in chunks)
 
 
+def test_provider_stream_cancellation_closes_http_context():
+    """Closing a Codex stream generator must unwind both HTTP contexts."""
+    closed = {"client": False, "response": False}
+
+    class _ResponseContext:
+        status_code = 200
+        text = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            closed["response"] = True
+
+        def iter_lines(self):
+            yield 'data: {"type":"response.output_text.delta","delta":"hello"}'
+            while True:
+                yield ""
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            closed["client"] = True
+
+        def stream(self, *args, **kwargs):
+            return _ResponseContext()
+
+    provider = CodexProvider(token_resolver=lambda: _FAKE_TOKEN)
+    with patch("coworker.providers.codex_provider.httpx.Client", return_value=_FakeClient()):
+        stream = provider.stream(model="chatgpt-4o", messages=[])
+        next(stream)
+        stream.close()
+
+    assert closed == {"client": True, "response": True}
+
+
 # -- Fix regression: call_id on assistant items ---------------------------------
 
 
@@ -2780,6 +2818,25 @@ def test_provider_configured_openai_codex(tmp_path, monkeypatch):
     assert mgr._provider_configured("openai-codex") is False
 
 
+def test_codex_descriptor_and_build_are_isolated_from_openai(tmp_path):
+    from coworker.providers.registry import build_provider_client, get_descriptor
+    from coworker.secrets import SecretStore
+
+    secrets = SecretStore(tmp_path / "secrets.json")
+    codex = get_descriptor("openai-codex")
+    openai = get_descriptor("openai")
+    assert codex is not None and codex.needs_key is False
+    assert codex.name == "openai-codex"
+    assert codex.recommended_model
+    assert "OAuth" in codex.title
+    assert openai is not None and openai.needs_key is True
+
+    secrets.put("provider:openai", {"api_key": "ordinary-key"})
+    codex_provider = build_provider_client("openai-codex", {}, secrets)
+    openai_provider = build_provider_client("openai", {"api_key": "ordinary-key"}, secrets)
+    assert isinstance(codex_provider, CodexProvider)
+    assert not isinstance(openai_provider, CodexProvider)
+
 # -- function_call_arguments.done with arguments field (Round 1 fix) ------------
 
 
@@ -3020,7 +3077,11 @@ def test_codex_tool_loop_via_websocket(tmp_path, monkeypatch):
                     # used to be dropped against an empty pending list, hanging the
                     # turn forever; the server now holds it and applies it the moment
                     # the item exists.
-                    ws.send_json({"type": "approval", "decision": "once"})
+                    ws.send_json({
+                        "type": "approval",
+                        "prompt_id": ev.get("data", {}).get("prompt_id"),
+                        "decision": "once",
+                    })
                 if ev["type"] == "turn_done":
                     break
 
@@ -3130,3 +3191,98 @@ def test_codex_tool_loop_via_websocket(tmp_path, monkeypatch):
         f"greeting.txt not found in {tmp_path}. Events: {event_types}, Stream calls: {stream_index[0]}, Errors: {errors}"
     )
     assert (tmp_path / "greeting.txt").read_text() == "hello from Codex"
+
+
+# -- config env override tests -------------------------------------------------
+
+
+def test_codex_config_env_overrides_subprocess():
+    """codex_config.py reads OAuth/Responses defaults from environment variables.
+
+    Because the module is imported by other provider modules at import time, the
+    only reliable way to test the env-gated defaults is in a fresh subprocess.
+    """
+    import subprocess
+    import sys
+
+    script = """
+import os
+
+expected = {
+    "CODEX_AUDIENCE": os.environ.get("CODEX_AUDIENCE", ""),
+    "CODEX_AUTH_DOMAIN": os.environ.get("CODEX_AUTH_DOMAIN", ""),
+    "CODEX_SCOPES": os.environ.get("CODEX_SCOPES", ""),
+    "CODEX_CLIENT_ID": os.environ.get("CODEX_CLIENT_ID", ""),
+    "CODEX_EXPERIMENTAL": os.environ.get("CODEX_EXPERIMENTAL", ""),
+}
+
+from coworker.providers import codex_config as cfg
+
+print("audience", cfg.CODEX_AUDIENCE)
+print("endpoint", cfg.CODEX_RESPONSES_ENDPOINT)
+print("domain", cfg.CODEX_AUTH_DOMAIN)
+print("token_url", cfg.CODEX_TOKEN_URL)
+print("authorize_url", cfg.CODEX_AUTHORIZE_URL)
+print("scopes", cfg.CODEX_SCOPES)
+print("client_id", cfg.CODEX_CLIENT_ID)
+print("experimental", cfg.CODEX_EXPERIMENTAL)
+
+# Custom env values should be reflected in the constants.
+assert cfg.CODEX_AUDIENCE == expected["CODEX_AUDIENCE"]
+assert cfg.CODEX_RESPONSES_ENDPOINT == expected["CODEX_AUDIENCE"] + "/responses"
+assert cfg.CODEX_AUTH_DOMAIN == expected["CODEX_AUTH_DOMAIN"]
+assert cfg.CODEX_TOKEN_URL == "https://" + expected["CODEX_AUTH_DOMAIN"] + "/oauth/token"
+assert cfg.CODEX_AUTHORIZE_URL == "https://" + expected["CODEX_AUTH_DOMAIN"] + "/authorize"
+assert cfg.CODEX_SCOPES == expected["CODEX_SCOPES"]
+assert cfg.CODEX_CLIENT_ID == expected["CODEX_CLIENT_ID"]
+assert cfg.CODEX_EXPERIMENTAL is False
+"""
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "CODEX_AUDIENCE": "https://custom.example.com/v1",
+            "CODEX_AUTH_DOMAIN": "auth.custom.example.com",
+            "CODEX_SCOPES": "openid email",
+            "CODEX_CLIENT_ID": "custom-client",
+            "CODEX_EXPERIMENTAL": "0",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            "codex_config env override subprocess failed:\n" + result.stdout + "\n" + result.stderr
+        )
+
+
+def test_codex_config_defaults_subprocess():
+    """Default values must match the documented fallback constants."""
+    import subprocess
+    import sys
+
+    script = """
+from coworker.providers import codex_config as cfg
+assert cfg.CODEX_CLIENT_ID == "coderd"
+assert cfg.CODEX_AUDIENCE == "https://api.openai.com/v1"
+assert cfg.CODEX_AUTH_DOMAIN == "auth.openai.com"
+assert cfg.CODEX_SCOPES == "openid profile email offline_access model.request"
+assert cfg.CODEX_RESPONSES_ENDPOINT == "https://api.openai.com/v1/responses"
+assert cfg.CODEX_EXPERIMENTAL is True
+"""
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            "codex_config default subprocess failed:\n" + result.stdout + "\n" + result.stderr
+        )

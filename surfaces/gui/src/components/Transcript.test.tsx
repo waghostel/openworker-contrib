@@ -13,7 +13,7 @@ const TURN: Item[] = [
   { kind: "user", text: "post the digest" },
   { kind: "assistant", text: "Checking what merged since yesterday." },
   { kind: "tool", id: "t1", name: "read_file", args: { path: "docs/runbook.md" }, status: "ok" },
-  { kind: "approval", name: "send_message", args: { target: "slack:T1/C9" }, reason: "", resolved: "once" },
+  { kind: "approval", promptId: "prompt-1", name: "send_message", args: { target: "slack:T1/C9" }, reason: "", resolved: "once" },
   { kind: "tool", id: "t2", name: "send_message", args: { target: "slack:T1/C9", text: "hi" }, status: "ok", preview: '{"ok": true}' },
   { kind: "assistant", text: "Posted to #all-openworker." },
 ];
@@ -61,7 +61,7 @@ describe("TurnGroup (Transcript §33)", () => {
   it("declined approvals keep their own 'Wanted to' row and surface on the collapsed line", () => {
     const items: Item[] = [
       { kind: "tool", id: "t1", name: "read_file", args: { path: "a.md" }, status: "ok" },
-      { kind: "approval", name: "run_shell", args: { command: "rm -rf build/" }, reason: "", resolved: "deny" },
+      { kind: "approval", promptId: "prompt-2", name: "run_shell", args: { command: "rm -rf build/" }, reason: "", resolved: "deny" },
     ];
     const { container } = render(<Transcript items={items} onApprove={vi.fn()} />);
     expect(screen.getByTestId("stepgroup-declined").textContent).toBe("1 declined");
@@ -128,7 +128,7 @@ describe("live turns (§33 flicker fix)", () => {
   it("a PENDING approval neither splits the turn nor promotes the narration", () => {
     const items: Item[] = [
       ...LIVE,
-      { kind: "approval", name: "write_file", args: { path: "app.html" }, reason: "" }, // unresolved
+      { kind: "approval", promptId: "prompt-3", name: "write_file", args: { path: "app.html" }, reason: "" }, // unresolved
     ];
     const { container } = render(<Transcript items={items} onApprove={vi.fn()} running />);
     expect(container.querySelectorAll("details.stepgroup")).toHaveLength(1);
