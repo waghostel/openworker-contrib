@@ -1772,9 +1772,13 @@ def create_app(manager: SessionManager) -> FastAPI:
                 visibility=_visibility(),
                 # Automation-run context (manual "Run now" rides this socket): lets the
                 # card offer the task-persistent "Allow every time" (§25). {} elsewhere.
-                data=manager.approval_prompt_data(session_id, _request),
+                data={
+                    **manager.approval_prompt_data(session_id, _request),
+                    "prompt_id": manager.current_prompt_id(session_id),
+                },
                 tool_call_id=getattr(_request, "tool_call_id", None),
             )
+            item.data = {**(item.data or {}), "prompt_id": manager.current_prompt_id(session_id)}
             # A fast client may have answered in the broadcast→park window (the engine
             # emitted PERMISSION_REQUIRED before this item existed) — apply the held
             # decision now so wait() below returns at once instead of hanging the turn
@@ -1804,6 +1808,7 @@ def create_app(manager: SessionManager) -> FastAPI:
                 allow_text=bool(args.get("allow_text", True)),
                 multi=bool(args.get("multi", False)),
                 tool_call_id=tool_call_id,
+                data={"prompt_id": manager.current_prompt_id(session_id)},
             )
             # A fast client may have answered in the broadcast→park window (Round 5).
             manager.apply_early_approval(session_id, item)
@@ -1821,6 +1826,7 @@ def create_app(manager: SessionManager) -> FastAPI:
                                 "allow_text": item.allow_text,
                                 "multi": item.multi,
                                 "header": str(args.get("header", "")),
+                                 "prompt_id": (item.data or {}).get("prompt_id"),
                             },
                         }
                     )
@@ -1837,9 +1843,11 @@ def create_app(manager: SessionManager) -> FastAPI:
                 data={
                     "path": str(args.get("path", "")),
                     "writable": bool(args.get("writable", False)),
+                    "prompt_id": manager.current_prompt_id(session_id),
                 },
                 tool_call_id=tool_call_id,
             )
+            item.data = {**(item.data or {}), "prompt_id": manager.current_prompt_id(session_id)}
             # A fast client may have answered in the broadcast→park window (Round 5).
             manager.apply_early_approval(session_id, item)
             if item.state == "pending":
@@ -1886,7 +1894,9 @@ def create_app(manager: SessionManager) -> FastAPI:
                 inbox=_route(),
                 visibility=_visibility(),
                 tool_call_id=tool_call_id,
+                data={"prompt_id": manager.current_prompt_id(session_id)},
             )
+            item.data = {**(item.data or {}), "prompt_id": manager.current_prompt_id(session_id)}
             # A fast client may have answered in the broadcast→park window (Round 5).
             manager.apply_early_approval(session_id, item)
             if item.state == "pending":
@@ -1921,12 +1931,17 @@ def create_app(manager: SessionManager) -> FastAPI:
                 {"type": "model_changed", "data": {"model": model, "text": notice}},
             )
 
-        def _resolve_pending(kind: str, resolution: str) -> None:
+        def _resolve_pending(kind: str, prompt_id: object, resolution: str) -> None:
             # Live WS responses resolve THE session's pending prompt OF THE SAME KIND
             # (one at a time, since the agent blocks). A response whose kind doesn't
             # match any pending item is never applied to a different kind of prompt.
             # Reconnect / Inbox resolve by id via REST instead.
-            pend = [i for i in manager.inbox.pending(session_id) if i.kind == kind]
+            if not isinstance(prompt_id, str) or not prompt_id:
+                return
+            pend = [
+                i for i in manager.inbox.pending(session_id)
+                if i.kind == kind and (i.data or {}).get("prompt_id") == prompt_id
+            ]
             if pend:
                 manager.inbox.resolve(pend[0].id, resolution)
                 return
@@ -1938,7 +1953,7 @@ def create_app(manager: SessionManager) -> FastAPI:
             # identity (kind + generation) and first-write-wins — a stray answer with no
             # matching prompt broadcast in flight, or a stale/late/duplicate decision,
             # is rejected here and never queued for a future prompt.
-            manager.hold_early_approval(session_id, kind, resolution)
+            manager.hold_early_approval(session_id, kind, prompt_id, resolution)
 
         workspace = ws.query_params.get("workspace")
         mcp_tools = await manager.prepare_mcp_tools(
@@ -2016,8 +2031,10 @@ def create_app(manager: SessionManager) -> FastAPI:
                     # decision — without it, stray/stale/duplicate responses can't be
                     # queued and leak onto a later prompt.
                     prompt_kind = _PROMPT_KIND_BY_EVENT.get(event.type.value)
+                    prompt_id = None
                     if prompt_kind is not None:
-                        manager.begin_early_prompt(session_id, prompt_kind)
+                        prompt_id = manager.begin_early_prompt(session_id, prompt_kind)
+                        event.data = {**event.data, "prompt_id": prompt_id}
                     # Broadcast to every socket viewing this session (this socket included — it's a
                     # registered client), so a second view of the same session stays in sync too.
                     await manager.broadcast_session(
@@ -2079,10 +2096,10 @@ def create_app(manager: SessionManager) -> FastAPI:
                     await reject_input("Invalid WebSocket message: missing string type.")
                     continue
                 if kind == "approval":
-                    _resolve_pending(KIND_APPROVAL, message.get("decision", "deny"))
+                    _resolve_pending(KIND_APPROVAL, message.get("prompt_id"), message.get("decision", "deny"))
                 elif kind == "directory_response":
                     _resolve_pending(
-                        KIND_DIRECTORY,
+                        KIND_DIRECTORY, message.get("prompt_id"),
                         json.dumps(
                             {
                                 "granted": bool(message.get("granted")),
@@ -2093,7 +2110,7 @@ def create_app(manager: SessionManager) -> FastAPI:
                     )
                 elif kind == "plan_response":
                     _resolve_pending(
-                        KIND_PLAN,
+                        KIND_PLAN, message.get("prompt_id"),
                         json.dumps(
                             {
                                 "approved": bool(message.get("approved")),
@@ -2103,9 +2120,7 @@ def create_app(manager: SessionManager) -> FastAPI:
                         ),
                     )
                 elif kind == "question_response":
-                    _resolve_pending(
-                        KIND_QUESTION, str(message.get("answer", ""))
-                    )
+                    _resolve_pending(KIND_QUESTION, message.get("prompt_id"), str(message.get("answer", "")))
                 elif kind == "interrupt":
                     engine.request_interrupt()
                 elif kind == "retry":
@@ -2392,6 +2407,7 @@ def _openai_stream(
     # call_id → {"name": str, "arguments": str, "index": int, "emitted_name": bool}
     tool_stream_state: dict[str, dict[str, Any]] = {}
     has_tool_calls = False
+    emitted_text = False
     finish_reason: str | None = None
 
     try:
@@ -2403,6 +2419,12 @@ def _openai_stream(
 
             if chunk.text_delta:
                 delta["content"] = chunk.text_delta
+                emitted_text = True
+            elif chunk.turn and chunk.turn.text and not emitted_text:
+                # Providers using the base stream fallback return the complete
+                # answer on the final turn rather than emitting text deltas.
+                delta["content"] = chunk.turn.text
+                emitted_text = True
 
             if chunk.turn and chunk.turn.tool_calls:
                 has_tool_calls = True

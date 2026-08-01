@@ -194,6 +194,7 @@ class InboxStore:
         options=None,
         allow_text=True,
         multi=False,
+        data=None,
         tool_call_id=None,
     ) -> InboxItem:
         return self.add(
@@ -206,6 +207,7 @@ class InboxStore:
             options=options,
             allow_text=allow_text,
             multi=multi,
+            data=data,
             tool_call_id=tool_call_id,
         )
 

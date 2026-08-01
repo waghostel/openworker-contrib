@@ -27,7 +27,7 @@ from .anthropic_provider import AnthropicProvider
 from .base import ProviderClient
 from .bedrock_provider import BedrockProvider
 from .codex_auth import access_token, clear_token as codex_clear_token, status as codex_status
-from .codex_config import CODEX_RESPONSES_ENDPOINT
+from .codex_config import CODEX_EXPERIMENTAL, CODEX_RESPONSES_ENDPOINT
 from .codex_provider import CodexProvider
 from .gemini_provider import GeminiProvider
 from .openai_provider import OpenAIProvider
@@ -674,7 +674,7 @@ DESCRIPTORS: list[ProviderDescriptor] = [
     ),
     ProviderDescriptor(
         name="openai-codex",
-        title="ChatGPT / Codex (OAuth)",
+        title="ChatGPT / Codex (OAuth)" + (" (experimental)" if CODEX_EXPERIMENTAL else ""),
         needs_key=False,
         fields=[
             ProviderField(
@@ -683,12 +683,17 @@ DESCRIPTORS: list[ProviderDescriptor] = [
                 secret=False,
                 required=False,
                 placeholder=CODEX_RESPONSES_ENDPOINT,
-                help="Leave blank for the default OpenAI Responses endpoint.",
+                help=(
+                    "Leave blank for the default OpenAI Responses endpoint. "
+                    "OAuth client, scopes, and endpoints are provisional; "
+                    "override via CODEX_CLIENT_ID / CODEX_AUTH_DOMAIN / CODEX_SCOPES / CODEX_API_BASE."
+                ),
             ),
         ],
         build=_build_codex,
         recommended_model="chatgpt-4o",
-        blurb="OAuth sign-in for ChatGPT/Codex models — no API key needed.",
+        blurb="OAuth sign-in for ChatGPT/Codex models — no API key needed. "
+        "Defaults are provisional; verify against a live ChatGPT/Codex account before relying on them.",
     ),
     ProviderDescriptor(
         name="ollama",

@@ -83,10 +83,12 @@ def _redact_sensitive(text: str) -> str:
 
 # Default Responses API endpoint (from shared config).
 # SECURITY: The default points to the standard OpenAI Responses API. Codex OAuth tokens
-# obtained through the PKCE flow are intended for use with OpenAI's official API. If you
-# connect to a self-hosted or third-party Codex-compatible endpoint, verify that it is
-# trustworthy — OAuth tokens grant broad access to the authenticated account. The env var
-# CODEX_API_BASE can override this default at build time (see registry._build_codex).
+# obtained through the PKCE flow are intended for use with OpenAI's official API. The
+# OAuth client, scopes, and endpoints are provisional (see codex_config.py); set
+# CODEX_EXPERIMENTAL=0 only after validating the current defaults against a live account.
+# If you connect to a self-hosted or third-party Codex-compatible endpoint, verify that
+# it is trustworthy — OAuth tokens grant broad access to the authenticated account. The
+# env vars CODEX_API_BASE / CODEX_AUDIENCE / CODEX_AUTH_DOMAIN can override defaults.
 # WARNING: Pointing this to a third-party server leaks your OAuth bearer token to that
 # server. Only use custom endpoints you fully trust.
 

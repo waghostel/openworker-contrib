@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 import os
 import re
 import shutil
@@ -105,6 +106,7 @@ class _EarlyPrompt:
 
     kind: str  # inbox kind: KIND_APPROVAL / KIND_DIRECTORY / KIND_PLAN
     generation: int
+    prompt_id: str
 
 
 @dataclass
@@ -836,7 +838,10 @@ class SessionManager:
                 body=_approval_body(request),
                 inbox=self.inbox_routing.route_for(session_id, agent),
                 tool_call_id=getattr(request, "tool_call_id", None),
-                data=self.approval_prompt_data(session_id, request),
+                data={
+                    **self.approval_prompt_data(session_id, request),
+                    "prompt_id": self.current_prompt_id(session_id),
+                },
             )
             # A live socket may have answered in the broadcast→park window: apply the
             # held decision now so wait() below returns instead of hanging (Round 5).
@@ -859,6 +864,7 @@ class SessionManager:
                 data={
                     "path": str(args.get("path", "")),
                     "writable": bool(args.get("writable", False)),
+                    "prompt_id": self.current_prompt_id(session_id),
                 },
                 tool_call_id=tool_call_id,
             )
@@ -893,6 +899,7 @@ class SessionManager:
                 body=str(args.get("plan", "")),
                 inbox=self.inbox_routing.route_for(session_id, agent),
                 tool_call_id=tool_call_id,
+                data={"prompt_id": self.current_prompt_id(session_id)},
             )
             # A live socket may have answered in the broadcast→park window: apply the
             # held decision now so wait() below returns instead of hanging (Round 5).
@@ -917,7 +924,7 @@ class SessionManager:
             self.save(session_id, engine)
 
     # -- early-prompt decisions (broadcast→park race, Round 5 + Round 6 hardening) ---
-    def begin_early_prompt(self, session_id: str, kind: str) -> None:
+    def begin_early_prompt(self, session_id: str, kind: str) -> str:
         """Open the broadcast→park window for ONE prompt, giving it an identity
         (kind + generation). Called by the turn driver right BEFORE broadcasting the
         prompt event (permission_required / directory_requested / plan_proposed) and
@@ -926,10 +933,12 @@ class SessionManager:
         apply_early_approval the moment the item is parked."""
         gen = self._early_generation.get(session_id, 0) + 1
         self._early_generation[session_id] = gen
-        self._early_prompts[session_id] = _EarlyPrompt(kind=kind, generation=gen)
+        prompt_id = str(uuid.uuid4())
+        self._early_prompts[session_id] = _EarlyPrompt(kind=kind, generation=gen, prompt_id=prompt_id)
+        return prompt_id
 
     def hold_early_approval(
-        self, session_id: str, kind: str, resolution: str
+        self, session_id: str, kind: str, prompt_id: str, resolution: str
     ) -> bool:
         """Hold a live-socket decision that arrived BEFORE the engine parked the prompt
         item — the engine broadcasts the prompt event *before* the ws approver adds the
@@ -944,7 +953,7 @@ class SessionManager:
         wins: duplicates are idempotent no-ops). Returns True when the decision was
         accepted."""
         prompt = self._early_prompts.get(session_id)
-        if prompt is None or prompt.kind != kind:
+        if prompt is None or prompt.kind != kind or prompt.prompt_id != prompt_id:
             return False
         if session_id in self._early_approvals:
             return False
@@ -952,6 +961,10 @@ class SessionManager:
             kind=kind, generation=prompt.generation, resolution=resolution
         )
         return True
+
+    def current_prompt_id(self, session_id: str) -> str | None:
+        prompt = self._early_prompts.get(session_id)
+        return prompt.prompt_id if prompt else None
 
     def apply_early_approval(self, session_id: str, item) -> bool:
         """After a prompt item is parked, apply any decision that arrived before it was
@@ -3122,7 +3135,8 @@ class SessionManager:
                 # generation scoped) rather than dropped or leaked onto a later prompt.
                 prompt_kind = _PROMPT_KIND_BY_EVENT.get(event.type.value)
                 if prompt_kind is not None:
-                    self.begin_early_prompt(session_id, prompt_kind)
+                    prompt_id = self.begin_early_prompt(session_id, prompt_kind)
+                    event.data = {**event.data, "prompt_id": prompt_id}
                 # Stream every event to any socket viewing this session, so a background turn
                 # (channel delivery, self-wake, durable resume) is seen live — not just on reselect.
                 await self.broadcast_session(
