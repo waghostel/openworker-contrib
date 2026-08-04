@@ -11,6 +11,7 @@ so they never share a profile or state space.
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import json
 import logging
@@ -37,6 +38,16 @@ from .codex_config import (
 logger = logging.getLogger("coworker.codex_auth")
 
 CODEX_PROFILE = "provider:openai-codex"
+_TRANSPORT_ERROR_CATEGORIES = frozenset(
+    {
+        "invalid_token",
+        "entitlement",
+        "quota",
+        "unsupported_feature",
+        "incomplete",
+        "upstream",
+    }
+)
 
 # Pending PKCE verifiers keyed by OAuth state; in-process only.
 _pending_lock = threading.Lock()
@@ -44,7 +55,10 @@ _pending_logins: dict[str, dict[str, Any]] = {}
 _PENDING_TTL = 600
 _TOKEN_EXCHANGE_TIMEOUT = 15
 _REFRESH_TIMEOUT = 15
-_REFRESH_WAIT_TIMEOUT = 30
+# Lifecycle operations may need to wait for the refresh transaction, which holds
+# the store lock across the bounded HTTP request.
+_REFRESH_WAIT_TIMEOUT = _REFRESH_TIMEOUT + 10
+_LIFECYCLE_STORE_TIMEOUT = _REFRESH_TIMEOUT + 10
 _CLOCK_SKEW_SECONDS = 60
 
 
@@ -283,36 +297,55 @@ def complete_login(
                 refresh_state.active_login_operation = None
             return {"ok": False, "error": "sign-in superseded"}
 
-        # Advance the generation immediately before storage and clear cached
-        # refresh fields while still holding the same condition.  _store_tokens
-        # is intentionally inside this critical section so refresh finalization
-        # cannot interleave with the login commit.
+        # Reserve the commit generation, then release the condition before the
+        # cross-process store transaction.  Holding both locks creates a cycle
+        # with refresh finalization and lifecycle invalidation.
         _advance_generation(refresh_state)
-        stored = _store_tokens(secrets, token_data)
-        if not stored:
-            refresh_state.invalidated = True
-            refresh_state.refresh_allowed = False
-            refresh_state.active_login_operation = None
-            return {"ok": False, "error": "Token exchange returned malformed response"}
-        refresh_state.invalidated = False
-        refresh_state.refresh_allowed = True
+        commit_generation = refresh_state.generation
+
+    stored = False
+    profile: dict[str, Any] = {}
+    try:
+        with secrets.transaction(timeout=_LIFECYCLE_STORE_TIMEOUT):
+            stored = _store_tokens(secrets, token_data, reset_transport=True)
+            profile = (secrets.get(CODEX_PROFILE) or {}) if stored else {}
+    except Exception:
+        logger.error("Codex token storage failed")
+
+    superseded_identity: Optional[str] = None
+    with refresh_state.cond:
+        still_current = (
+            refresh_state.active_login_operation == login_operation
+            and refresh_state.generation == commit_generation
+        )
         refresh_state.active_login_operation = None
-        try:
-            profile = secrets.get(CODEX_PROFILE) or {}
-        except Exception:
+        if not still_current:
+            # Do not delete a newer login.  A token written by this operation
+            # has a unique credential identity, so it can be scrubbed safely.
+            superseded_identity = profile.get("credential_identity") if stored else None
+        elif not stored:
             refresh_state.invalidated = True
             refresh_state.refresh_allowed = False
-            refresh_state.active_login_operation = None
-            logger.error("Codex token read failed")
-            return {"ok": False, "error": "token storage failed"}
-        return {
-            "ok": True,
-            "signed_in": stored,
-            "account": profile.get("account", ""),
-        }
+            return {"ok": False, "error": "Token exchange returned malformed response"}
+        else:
+            refresh_state.invalidated = False
+            refresh_state.refresh_allowed = True
+            return {"ok": True, "signed_in": True, "account": profile.get("account", "")}
+
+    if superseded_identity:
+        try:
+            with secrets.transaction(timeout=_LIFECYCLE_STORE_TIMEOUT):
+                current = secrets.get(CODEX_PROFILE) or {}
+                if current.get("credential_identity") == superseded_identity:
+                    secrets.delete(CODEX_PROFILE)
+        except Exception:
+            logger.error("Codex superseded login cleanup failed")
+    return {"ok": False, "error": "sign-in superseded"}
 
 
-def _store_tokens(secrets: SecretStore, token: Any) -> bool:
+def _store_tokens(
+    secrets: SecretStore, token: Any, *, reset_transport: bool = False
+) -> bool:
     """Store token data into the profile. Returns ``True`` if the access_token
     was written, ``False`` if the response lacked a valid access_token (existing
     profile is NOT overwritten in that case).
@@ -332,7 +365,18 @@ def _store_tokens(secrets: SecretStore, token: Any) -> bool:
             return False
 
         profile = secrets.get(CODEX_PROFILE) or {"type": "oauth", "enabled": True}
+        profile["credential_revision"] = int(profile.get("credential_revision") or 0) + 1
+        profile["credential_identity"] = _secrets.token_urlsafe(18)
         profile["access_token"] = access_token_value
+        # A new login invalidates evidence tied to the previous credential.
+        # Refresh-token rotation keeps the account/session evidence intact.
+        if reset_transport:
+            profile.pop("transport_verified", None)
+            profile.pop("verified_model", None)
+            profile.pop("verified_models", None)
+            profile.pop("transport_verified_at", None)
+            profile.pop("transport_verified_revision", None)
+            profile.pop("transport_verified_identity", None)
         # Only store refresh_token if it is a non-empty string.
         refresh = token.get("refresh_token")
         if refresh and isinstance(refresh, str):
@@ -346,8 +390,11 @@ def _store_tokens(secrets: SecretStore, token: Any) -> bool:
             logger.warning("Codex token response expiration was invalid; using default")
             expires_in = 3600
         profile["expires"] = _now() + expires_in - _CLOCK_SKEW_SECONDS
-        # Best-effort account info from id_token (JWT payload)
+        # Best-effort display info from id_token (JWT payload).  An email/name is
+        # only a display account; account_id is populated exclusively from an
+        # explicit account_id/accountId field.
         id_token = token.get("id_token", "")
+        claims: dict[str, Any] = {}
         if id_token and isinstance(id_token, str):
             try:
                 payload = id_token.split(".")[1]
@@ -355,9 +402,25 @@ def _store_tokens(secrets: SecretStore, token: Any) -> bool:
                 import json as _json
                 claims = _json.loads(base64.urlsafe_b64decode(padded))
                 profile["account"] = claims.get("email") or claims.get("name") or ""
-                profile["user_id"] = claims.get("sub") or ""
             except Exception:
                 pass
+        explicit_account_id = token.get("account_id") or token.get("accountId")
+        if not explicit_account_id:
+            explicit_account_id = claims.get("account_id") or claims.get("accountId")
+        auth_claims = claims.get("https://api.openai.com/auth")
+        if isinstance(auth_claims, dict):
+            if not explicit_account_id:
+                explicit_account_id = auth_claims.get("chatgpt_account_id")
+            plan_type = auth_claims.get("chatgpt_plan_type")
+            if isinstance(plan_type, str) and plan_type.strip():
+                profile["plan_type"] = plan_type.strip()
+            user_id = auth_claims.get("chatgpt_user_id") or auth_claims.get("user_id")
+            if isinstance(user_id, str) and user_id.strip():
+                profile["user_id"] = user_id.strip()
+        if isinstance(explicit_account_id, str) and explicit_account_id.strip():
+            profile["account_id"] = explicit_account_id.strip()
+        elif reset_transport:
+            profile.pop("account_id", None)
         secrets.put(CODEX_PROFILE, profile)
         return True
     except Exception:
@@ -408,42 +471,202 @@ def status(secrets: SecretStore) -> dict[str, Any]:
         else ""
     )
 
+    transport_verified = bool(profile.get("transport_verified"))
+    verified_model = profile.get("verified_model") or ""
+    verified_models = [
+        model for model in (profile.get("verified_models") or []) if isinstance(model, str)
+    ]
+    verified_at = profile.get("transport_verified_at") or ""
+    verified_revision = int(profile.get("transport_verified_revision") or -1)
+    credential_revision = int(profile.get("credential_revision") or 0)
+    verified_identity = profile.get("transport_verified_identity")
+    credential_identity = profile.get("credential_identity")
+    plan_type = profile.get("plan_type") or ""
+
+    # Readiness is intentionally stricter than signed-in: evidence belongs to
+    # the currently valid credential and to the selected model, not merely to a
+    # historical successful request.
+    selected_model_ready = (
+        transport_verified
+        and bool(verified_model)
+        and verified_model in verified_models
+        and verified_revision == credential_revision
+        and bool(credential_identity)
+        and verified_identity == credential_identity
+        and bool(access_token)
+        and expires > _now()
+    )
+
+    def _status_payload(**values: Any) -> dict[str, Any]:
+        payload = dict(values)
+        payload.update(
+            {
+                "model_ready": selected_model_ready,
+                "transport_status": (
+                    "verified"
+                    if selected_model_ready
+                    else ("unverified" if access_token else "unavailable")
+                ),
+                "verified_models": verified_models,
+            }
+        )
+        if plan_type:
+            payload["plan_type"] = plan_type
+        error_category = profile.get("last_error_category")
+        error_at = profile.get("last_error_at")
+        if error_category in _TRANSPORT_ERROR_CATEGORIES and isinstance(error_at, str):
+            payload["last_error_category"] = error_category
+            payload["last_error_at"] = error_at
+        if selected_model_ready:
+            payload.update(
+                {
+                    "model_ready": True,
+                    "transport_status": "verified",
+                    "verified_model": verified_model,
+                    "verified_models": verified_models,
+                    "transport_verified_at": verified_at,
+                    "credential_revision": credential_revision,
+                    "transport_verified_revision": verified_revision,
+                }
+            )
+        return payload
+
     if not access_token:
-        return {
-            "signed_in": False,
-            "status": "signed_out",
-            "account": profile.get("account") or "",
-            "expired": False,
-            "expires_at": expires_at,
-        }
+        return _status_payload(
+            signed_in=False,
+            status="signed_out",
+            account=profile.get("account") or "",
+            expired=False,
+            expires_at=expires_at,
+        )
 
     if expires > _now():
-        return {
-            "signed_in": True,
-            "status": "signed_in",
-            "account": profile.get("account") or "",
-            "expired": False,
-            "expires_at": expires_at,
-        }
+        return _status_payload(
+            signed_in=True,
+            status="signed_in",
+            account=profile.get("account") or "",
+            expired=False,
+            expires_at=expires_at,
+        )
 
     # Token is expired.
     refresh_failed_flag = bool(profile.get("refresh_failed"))
     if refresh_token and not refresh_failed_flag:
-        return {
-            "signed_in": True,
-            "status": "expired",
-            "account": profile.get("account") or "",
-            "expired": True,
-            "expires_at": expires_at,
-        }
+        return _status_payload(
+            signed_in=True,
+            status="expired",
+            account=profile.get("account") or "",
+            expired=True,
+            expires_at=expires_at,
+        )
 
-    return {
-        "signed_in": True,
-        "status": "refresh_failed",
-        "account": profile.get("account") or "",
-        "expired": True,
-        "expires_at": expires_at,
-    }
+    return _status_payload(
+        signed_in=True,
+        status="refresh_failed",
+        account=profile.get("account") or "",
+        expired=True,
+        expires_at=expires_at,
+    )
+
+
+def mark_transport_error(secrets: SecretStore, category: str) -> None:
+    """Persist only a validated, non-secret upstream error category and timestamp."""
+    if category not in _TRANSPORT_ERROR_CATEGORIES:
+        return
+    with secrets.transaction():
+        profile = secrets.get(CODEX_PROFILE) or {}
+        if not profile:
+            return
+        profile["last_error_category"] = category
+        profile["last_error_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        secrets.put(CODEX_PROFILE, profile)
+
+
+def mark_transport_verified(
+    secrets: SecretStore,
+    model: str,
+    revision: Optional[int] = None,
+    identity: Optional[str] = None,
+    *,
+    verified_at: Optional[str] = None,
+) -> None:
+    """Record a successful no-key transport without exposing credential material.
+
+    Login alone never sets this flag.  It is written only after a provider request
+    has completed successfully, so status consumers can distinguish OAuth login
+    from an actually verified model transport.
+    """
+    state = _get_refresh_state(_canonical_profile_key(secrets))
+    stale_status_identity: Optional[str] = None
+    with state.cond:
+        if state.invalidated and not state.refresh_allowed:
+            return
+        generation = state.generation
+    try:
+        with secrets.transaction():
+            profile = secrets.get(CODEX_PROFILE) or {}
+            if not profile.get("access_token"):
+                return
+            current_revision = int(profile.get("credential_revision") or 0)
+            current_identity = profile.get("credential_identity")
+            verified_identity = current_identity
+            if revision is not None and revision != current_revision:
+                return
+            if identity is not None and identity != current_identity:
+                return
+            profile["transport_verified"] = True
+            profile["verified_model"] = model
+            verified_models = profile.get("verified_models")
+            if not isinstance(verified_models, list):
+                verified_models = []
+            if model not in verified_models:
+                verified_models.append(model)
+            profile["verified_models"] = verified_models
+            profile["transport_verified_revision"] = current_revision
+            profile["transport_verified_identity"] = current_identity
+            profile["transport_verified_at"] = verified_at or datetime.datetime.now(
+                datetime.timezone.utc
+            ).isoformat()
+            secrets.put(CODEX_PROFILE, profile)
+    except Exception:
+        logger.error("Codex transport status storage failed")
+        return
+    with state.cond:
+        if state.generation != generation:
+            # A logout/login raced the write.  Remove only evidence belonging
+            # to the credential that was verified by this callback.
+            stale_status_identity = verified_identity
+    if stale_status_identity:
+        try:
+            with secrets.transaction():
+                current = secrets.get(CODEX_PROFILE) or {}
+                if current.get("credential_identity") == stale_status_identity:
+                    current.pop("transport_verified", None)
+                    current.pop("verified_model", None)
+                    current.pop("verified_models", None)
+                    current.pop("transport_verified_revision", None)
+                    current.pop("transport_verified_identity", None)
+                    secrets.put(CODEX_PROFILE, current)
+        except Exception:
+            logger.error("Codex stale transport status cleanup failed")
+
+
+def access_token_with_revision(
+    secrets: SecretStore,
+) -> Optional[tuple[str, int, Optional[str]]]:
+    """Resolve token, credential revision, and identity atomically."""
+    # Keep the token and revision in one store transaction so a callback cannot
+    # pair credentials from different generations.
+    with secrets.transaction():
+        token = access_token(secrets)
+        if not token:
+            return None
+        profile = secrets.get(CODEX_PROFILE) or {}
+        return (
+            token,
+            int(profile.get("credential_revision") or 0),
+            profile.get("credential_identity"),
+        )
 
 
 def logout(secrets: SecretStore) -> dict[str, Any]:
@@ -460,25 +683,41 @@ def logout(secrets: SecretStore) -> dict[str, Any]:
         # store fails, the persisted profile may still contain a usable token.
         state.invalidated = True
         state.refresh_allowed = False
-        try:
+    # Do not hold state.cond while waiting for a refresh transaction: the
+    # refresh finalizer needs that condition to observe the invalidation.
+    try:
+        with secrets.transaction(timeout=_LIFECYCLE_STORE_TIMEOUT):
+            # The public logout contract is full profile deletion.  The
+            # generation/revocation state above protects this delete from
+            # stale callbacks and refreshes recreating it.
             secrets.delete(CODEX_PROFILE)
-        except Exception:
-            # Do not include exception text: a custom store could put secrets
-            # in its exception message.
-            logger.error("Codex credential deletion failed during logout")
-            return {
-                "ok": False,
-                "signed_in": False,
-                "error": "Unable to delete Codex credentials",
-            }
+    except Exception:
+        # Do not include exception text: a custom store could put secrets
+        # in its exception message.
+        logger.error("Codex credential deletion failed during logout")
+        return {
+            "ok": False,
+            "signed_in": False,
+            "error": "Unable to delete Codex credentials",
+        }
     return {"ok": True, "signed_in": False}
 
 
-def _set_refresh_failed(secrets: SecretStore, failed: bool = True) -> None:
+def _set_refresh_failed(
+    secrets: SecretStore,
+    failed: bool = True,
+    *,
+    expected_identity: Optional[str] = None,
+    expected_revision: Optional[int] = None,
+) -> None:
     """Persist or clear the ``refresh_failed`` flag in the profile."""
     try:
         profile = secrets.get(CODEX_PROFILE) or {}
         if profile:
+            if expected_identity is not None and profile.get("credential_identity") != expected_identity:
+                return
+            if expected_revision is not None and int(profile.get("credential_revision") or 0) != expected_revision:
+                return
             profile["refresh_failed"] = failed
             secrets.put(CODEX_PROFILE, profile)
     except Exception:
@@ -574,98 +813,125 @@ def _refresh(secrets: SecretStore) -> Optional[str]:
         state.refreshing = True
         state.result = None
         leader_gen = state.generation
+        leader_identity = profile.get("credential_identity")
+        leader_revision = int(profile.get("credential_revision") or 0)
 
-    # --- leader: do the HTTP call --------------------------------------------
     result: Optional[str] = None
     token_data: Any = None
+    stored_in_transaction = False
+    refresh_identity: Optional[str] = None
     try:
-        try:
-            resp = httpx.post(
-                CODEX_TOKEN_URL,
-                data={
-                    "grant_type": "refresh_token",
-                    "client_id": CODEX_CLIENT_ID,
-                    "refresh_token": refresh_token,
-                },
-                timeout=_REFRESH_TIMEOUT,
-            )
-        except httpx.TimeoutException:
-            logger.warning("Codex token refresh timed out")
-        except httpx.RequestError:
-            logger.warning("Codex token refresh request failed")
-        except Exception:
-            logger.warning("Codex token refresh request failed")
-        else:
-            try:
-                if resp.status_code != 200:
-                    logger.warning("Codex token refresh returned a non-success HTTP response")
-                else:
+        # This transaction intentionally includes the network request.  The
+        # refresh token is rotating/one-shot, so read -> request -> commit must
+        # be one cross-process critical section.
+        with secrets.transaction():
+            current = secrets.get(CODEX_PROFILE) or {}
+            current_expires = _safe_float(current.get("expires"))
+            if current.get("access_token") and current_expires > _now():
+                result = current.get("access_token")
+            else:
+                refresh_token = current.get("refresh_token")
+                if refresh_token:
                     try:
-                        token_data = resp.json()
+                        resp = httpx.post(
+                            CODEX_TOKEN_URL,
+                            data={
+                                "grant_type": "refresh_token",
+                                "client_id": CODEX_CLIENT_ID,
+                                "refresh_token": refresh_token,
+                            },
+                            timeout=_REFRESH_TIMEOUT,
+                        )
+                    except httpx.TimeoutException:
+                        logger.warning("Codex token refresh timed out")
+                    except httpx.RequestError:
+                        logger.warning("Codex token refresh request failed")
                     except Exception:
-                        logger.warning("Codex token refresh returned invalid JSON")
-            except Exception:
-                logger.warning("Codex token refresh response handling failed")
-    finally:
-        with state.cond:
-            try:
-                if leader_gen != state.generation:
-                    # Generation changed — discard result without persisting tokens,
-                    # clearing newer credentials, or setting refresh_failed on a
-                    # newer session.
-                    state.result = None
-                    state.completed = False
-                    state.timestamp = 0.0
-                else:
-                    # Still the current generation: persist the result.  Storage is
-                    # deliberately guarded here as well as in the helpers: a custom
-                    # SecretStore or a test double may still raise from either call.
-                    stored = False
-                    if token_data is not None and isinstance(token_data, dict):
-                        try:
-                            stored = _store_tokens(secrets, token_data)
-                        except Exception:
-                            logger.error("Codex token storage failed")
-                        if stored:
-                            state.invalidated = False
-                            state.refresh_allowed = True
-                            try:
-                                result = (secrets.get(CODEX_PROFILE) or {}).get("access_token")
-                            except Exception:
-                                logger.error("Codex token read failed")
-                                result = None
-                            try:
-                                _set_refresh_failed(secrets, False)
-                            except Exception:
-                                logger.error("Codex refresh status storage failed")
-                        else:
-                            # The old profile, if any, must not become a
-                            # usable fast-path token after a failed write.
-                            state.invalidated = True
-                            state.refresh_allowed = True
-                            try:
-                                _set_refresh_failed(secrets, True)
-                            except Exception:
-                                logger.error("Codex refresh status storage failed")
+                        logger.warning("Codex token refresh request failed")
                     else:
                         try:
-                            _set_refresh_failed(secrets, True)
+                            if resp.status_code != 200:
+                                logger.warning("Codex token refresh returned a non-success HTTP response")
+                            else:
+                                try:
+                                    token_data = resp.json()
+                                except Exception:
+                                    logger.warning("Codex token refresh returned invalid JSON")
+                                if isinstance(token_data, dict):
+                                    stored_in_transaction = _store_tokens(secrets, token_data)
+                                    if stored_in_transaction:
+                                        committed = secrets.get(CODEX_PROFILE) or {}
+                                        refresh_identity = committed.get("credential_identity")
+                                        committed["refresh_failed"] = False
+                                        secrets.put(CODEX_PROFILE, committed)
+                                        result = (secrets.get(CODEX_PROFILE) or {}).get("access_token")
                         except Exception:
-                            logger.error("Codex refresh status storage failed")
-                    state.result = result
-                    state.completed = True
-                    state.timestamp = _now()
-            except Exception:
-                # Keep the state terminal even if an unexpected storage or state
-                # operation escaped the guarded paths above.
-                logger.error("Codex token refresh finalization failed")
+                            logger.warning("Codex token refresh response handling failed")
+    finally:
+        stale_result: Optional[str] = None
+        mark_failed = False
+        with state.cond:
+            current_generation = leader_gen == state.generation
+            if not current_generation:
+                # Generation changed — discard the result without touching a
+                # newer session. Store cleanup happens after releasing cond.
+                stale_result = result
+                result = None
                 state.result = None
-                state.completed = leader_gen == state.generation
-                state.timestamp = _now() if state.completed else 0.0
-            finally:
-                # Waiter release must not depend on persistence succeeding.
-                state.refreshing = False
-                state.cond.notify_all()
+                state.completed = False
+                state.timestamp = 0.0
+            else:
+                mark_failed = result is None and not stored_in_transaction
+
+        if stale_result:
+            try:
+                with secrets.transaction():
+                    current = secrets.get(CODEX_PROFILE) or {}
+                    if (
+                        current.get("access_token") == stale_result
+                        and (
+                            current.get("credential_identity") == refresh_identity
+                            or (
+                                refresh_identity is None
+                                and leader_identity is None
+                            )
+                        )
+                    ):
+                        current["credential_revision"] = leader_revision + 1
+                        current["credential_identity"] = _secrets.token_urlsafe(18)
+                        current["expires"] = 0.0
+                        current.pop("transport_verified", None)
+                        current.pop("verified_model", None)
+                        current.pop("verified_models", None)
+                        current.pop("transport_verified_revision", None)
+                        current.pop("transport_verified_identity", None)
+                        secrets.put(CODEX_PROFILE, current)
+            except Exception:
+                logger.error("Codex stale refresh invalidation failed")
+        elif mark_failed:
+            _set_refresh_failed(
+                secrets,
+                True,
+                expected_identity=leader_identity,
+                expected_revision=leader_revision,
+            )
+
+        with state.cond:
+            if leader_gen == state.generation:
+                if token_data is not None and isinstance(token_data, dict) and result is None:
+                    state.invalidated = True
+                    state.refresh_allowed = True
+                state.result = result
+                state.completed = True
+                state.timestamp = _now()
+            else:
+                state.result = None
+                state.completed = False
+                state.timestamp = 0.0
+                result = None
+            # Waiter release must not depend on persistence succeeding.
+            state.refreshing = False
+            state.cond.notify_all()
     return result
 
 
@@ -685,19 +951,42 @@ def clear_token(secrets: SecretStore) -> None:
     # ``refreshing`` and will be discarded by the generation check.
     state = _get_refresh_state(_canonical_profile_key(secrets))
     with state.cond:
-        _advance_generation(state)
         profile = secrets.get(CODEX_PROFILE) or {}
-        if profile:
-            profile["expires"] = 0.0
-            try:
+        expected_identity = profile.get("credential_identity")
+        expected_revision = int(profile.get("credential_revision") or 0)
+        _advance_generation(state)
+    try:
+        with secrets.transaction(timeout=_LIFECYCLE_STORE_TIMEOUT):
+            profile = secrets.get(CODEX_PROFILE) or {}
+            # Do not invalidate a newer login that raced this request.
+            if profile and profile.get("credential_identity") == expected_identity and int(profile.get("credential_revision") or 0) == expected_revision:
+                profile["credential_revision"] = expected_revision + 1
+                profile["credential_identity"] = _secrets.token_urlsafe(18)
+                profile.pop("transport_verified", None)
+                profile.pop("verified_model", None)
+                profile.pop("verified_models", None)
+                profile.pop("transport_verified_revision", None)
+                profile.pop("transport_verified_identity", None)
+                profile["expires"] = 0.0
                 secrets.put(CODEX_PROFILE, profile)
-            except Exception:
-                # The old persisted expiry/token may still be present.  Keep
-                # access_token fail-closed and let a later refresh recover if
-                # the profile has a refresh token.
-                state.invalidated = True
-                state.refresh_allowed = True
-                logger.error("Unable to persist Codex token invalidation")
-                raise RuntimeError("Unable to persist Codex token invalidation") from None
-            state.invalidated = False
+    except TimeoutError:
+        # A refresh transaction may be holding the OS lock during HTTP.  Do
+        # not deadlock lifecycle invalidation behind that request; the
+        # generation change below makes its eventual result stale.
+        with state.cond:
+            state.invalidated = True
             state.refresh_allowed = True
+        logger.error("Unable to persist Codex token invalidation")
+        raise RuntimeError("Unable to persist Codex token invalidation") from None
+    except Exception:
+        # The old persisted expiry/token may still be present.  Keep
+        # access_token fail-closed and let a later refresh recover if it has
+        # a refresh token.
+        with state.cond:
+            state.invalidated = True
+            state.refresh_allowed = True
+        logger.error("Unable to persist Codex token invalidation")
+        raise RuntimeError("Unable to persist Codex token invalidation") from None
+    with state.cond:
+        state.invalidated = False
+        state.refresh_allowed = True

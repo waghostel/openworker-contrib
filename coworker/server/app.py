@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import time
+import urllib.parse
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
@@ -1536,12 +1537,76 @@ def create_app(manager: SessionManager) -> FastAPI:
                 ),
                 status_code=400,
             )
+        manager._refresh_provider("openai-codex")
         return HTMLResponse(
             _browser_page(
                 "Signed in",
                 "You're signed in to ChatGPT/Codex. You can close this tab and return to OpenWorker.",
             )
         )
+
+    @app.post("/v1/providers/openai-codex/callback")
+    async def codex_manual_callback(request: Request) -> Any:
+        """Complete PKCE from a pasted loopback callback, never from tokens."""
+        if not _origin_allowed(request.headers.get("origin")):
+            return JSONResponse(
+                {"error": {"message": "Origin is not allowed for this local endpoint"}},
+                status_code=403,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": {"message": "Invalid callback payload"}}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": {"message": "Invalid callback payload"}}, status_code=400)
+
+        token_keys = {
+            "access_token", "refresh_token", "id_token", "token",
+            "accesstoken", "refreshtoken", "idtoken", "authorization",
+        }
+        normalized_keys = {str(key).replace("-", "_").lower() for key in body}
+        if normalized_keys & token_keys:
+            return JSONResponse({"error": {"message": "Tokens are not accepted by this callback"}}, status_code=400)
+        if any(key not in {"callback_url", "code", "state"} for key in body):
+            return JSONResponse({"error": {"message": "Unexpected callback field"}}, status_code=400)
+
+        code = str(body.get("code") or "")
+        state = str(body.get("state") or "")
+        callback_url = body.get("callback_url")
+        if callback_url is not None:
+            if not isinstance(callback_url, str) or len(callback_url) > 4096:
+                return JSONResponse({"error": {"message": "Invalid callback URL"}}, status_code=400)
+            parsed = urllib.parse.urlsplit(callback_url)
+            port = os.environ.get(_CODEX_PORT_VAR) or manager._prefs.get("port", "8765")
+            expected_netloc = f"127.0.0.1:{port}"
+            if (
+                parsed.scheme != "http"
+                or parsed.netloc not in {expected_netloc, f"localhost:{port}"}
+                or parsed.path != CODEX_CALLBACK_PATH
+                or parsed.fragment
+            ):
+                return JSONResponse({"error": {"message": "Callback URL must be the local Codex redirect"}}, status_code=400)
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            query_keys = {key.replace("-", "_").lower() for key in query}
+            if query_keys - {"code", "state"} or query_keys & token_keys:
+                return JSONResponse({"error": {"message": "Callback URL contains unsupported fields"}}, status_code=400)
+            code = query.get("code", [""])[0]
+            state = query.get("state", [""])[0]
+
+        if not code or not state:
+            return JSONResponse({"error": {"message": "A valid authorization code and state are required"}}, status_code=400)
+
+        from ..providers.codex_auth import complete_login
+
+        port = os.environ.get(_CODEX_PORT_VAR) or manager._prefs.get("port", "8765")
+        redirect_uri = f"http://127.0.0.1:{port}{CODEX_CALLBACK_PATH}"
+        result = await asyncio.to_thread(
+            lambda: complete_login(manager.secrets, code, state, redirect_uri=redirect_uri)
+        )
+        if not result.get("ok"):
+            return JSONResponse({"ok": False, "error": result.get("error", "token_exchange_failed")}, status_code=400)
+        manager._refresh_provider("openai-codex")
+        return {"ok": True}
 
     @app.get("/v1/providers/openai-codex/status")
     def codex_provider_status(request: Request) -> Any:
@@ -1567,7 +1632,10 @@ def create_app(manager: SessionManager) -> FastAPI:
             )
         from ..providers.codex_auth import logout as codex_logout
 
-        return codex_logout(manager.secrets)
+        result = codex_logout(manager.secrets)
+        if result.get("ok"):
+            manager._refresh_provider("openai-codex")
+        return result
 
     # -- settings (model API key) -----------------------------------------------
     @app.get("/v1/settings")
@@ -2548,8 +2616,15 @@ def _openai_stream(
         yield _sse_chunk(
             {
                 "error": {
-                    "message": "Internal server error",
-                    "type": "stream_error",
+                    "message": "Codex upstream request failed"
+                    if getattr(exc, "category", None)
+                    else "Internal server error",
+                    "type": getattr(exc, "category", None) or "stream_error",
+                    **(
+                        {"code": getattr(exc, "category")}
+                        if getattr(exc, "category", None)
+                        else {}
+                    ),
                 }
             }
         )

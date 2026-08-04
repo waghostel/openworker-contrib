@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -26,8 +28,21 @@ logger = logging.getLogger("coworker.providers.registry")
 from .anthropic_provider import AnthropicProvider
 from .base import ProviderClient
 from .bedrock_provider import BedrockProvider
-from .codex_auth import access_token, clear_token as codex_clear_token, status as codex_status
-from .codex_config import CODEX_EXPERIMENTAL, CODEX_RESPONSES_ENDPOINT
+from .codex_auth import (
+    access_token,
+    access_token_with_revision,
+    clear_token as codex_clear_token,
+    mark_transport_error,
+    mark_transport_verified,
+    status as codex_status,
+)
+from .codex_config import (
+    CODEX_EXPERIMENTAL,
+    CODEX_RESPONSES_ENDPOINT,
+    CODEX_SUBSCRIPTION_ORIGINATOR,
+    CODEX_TRANSPORT,
+)
+from .codex_auth import CODEX_PROFILE
 from .codex_provider import CodexProvider
 from .gemini_provider import GeminiProvider
 from .openai_provider import OpenAIProvider
@@ -192,9 +207,9 @@ def _build_ollama(profile: dict[str, Any], secrets: Any) -> ProviderClient:
 def _build_codex(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     """Build a Codex provider that resolves its access token from SecretStore at call time."""
 
-    def token_resolver() -> Optional[str]:
+    def token_resolver() -> Any:
         try:
-            return access_token(secrets)
+            return access_token_with_revision(secrets)
         except Exception:
             logger.error("Codex token resolver failed")
             return None
@@ -202,13 +217,61 @@ def _build_codex(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     def clear_token() -> None:
         codex_clear_token(secrets)
 
+    def transport_succeeded(
+        model: str, revision: int = 0, identity: Optional[str] = None
+    ) -> None:
+        try:
+            mark_transport_verified(secrets, model, revision, identity)
+        except Exception:
+            # A status marker must never turn a successful model response into
+            # a failed request, and the exception may contain store details.
+            logger.error("Codex transport status storage failed")
+
+    def transport_error(category: str) -> None:
+        try:
+            mark_transport_error(secrets, category)
+        except Exception:
+            logger.error("Codex transport error status storage failed")
+
+    def account_id_resolver() -> Optional[str]:
+        current = secrets.get(CODEX_PROFILE) or {}
+        value = str(current.get("account_id") or "").strip()
+        return value or None
+
     # Allow override via environment variable for testing or self-hosted endpoints.
+    profile = profile or {}
+    transport = str(profile.get("transport") or os.environ.get("CODEX_TRANSPORT", CODEX_TRANSPORT)).strip().lower()
+    if transport not in {"responses", "subscription"}:
+        raise ValueError("Codex transport must be responses or subscription")
     default_endpoint = os.environ.get("CODEX_API_BASE", "").strip() or CODEX_RESPONSES_ENDPOINT
-    base_url = ((profile or {}).get("base_url") or "").strip() or default_endpoint
+    base_url = str(profile.get("base_url") or "").strip() or default_endpoint
+    configured_subscription_endpoint = (
+        str(profile.get("subscription_endpoint") or "").strip()
+        or os.environ.get("CODEX_SUBSCRIPTION_ENDPOINT", "").strip()
+    )
+    subscription_endpoint = configured_subscription_endpoint or None
+    subscription_originator = str(
+        profile.get("originator")
+        or os.environ.get("CODEX_SUBSCRIPTION_ORIGINATOR", "").strip()
+        or CODEX_SUBSCRIPTION_ORIGINATOR
+    ).strip()
+    account_id = str(profile.get("account_id") or "").strip() or None
+    if account_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", account_id):
+        raise ValueError("Codex account_id is invalid")
+    configured_host = urllib.parse.urlparse(base_url).hostname if profile.get("base_url") else None
+    allowed_base_hosts = {configured_host} if configured_host else None
     return CodexProvider(
         token_resolver=token_resolver,
         codex_clear_token=clear_token,
         base_url=base_url,
+        on_transport_success=transport_succeeded,
+        on_transport_error=transport_error,
+        transport=transport,
+        subscription_endpoint=subscription_endpoint,
+        subscription_originator=subscription_originator,
+        account_id=account_id,
+        account_id_resolver=account_id_resolver,
+        allowed_base_hosts=allowed_base_hosts,
     )
 
 

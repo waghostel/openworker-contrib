@@ -24,6 +24,16 @@ CODEX_AUDIENCE = _env_str("CODEX_AUDIENCE", "https://api.openai.com/v1")
 # Default Responses API endpoint (derived from audience).
 CODEX_RESPONSES_ENDPOINT = f"{CODEX_AUDIENCE}/responses"
 
+# Explicit, opt-in ChatGPT subscription transport.  These are configurable because
+# this backend is not a public API; Responses remains the default public mode.
+CODEX_TRANSPORT = _env_str("CODEX_TRANSPORT", "responses").lower()
+CODEX_SUBSCRIPTION_ENDPOINT = _env_str(
+    "CODEX_SUBSCRIPTION_ENDPOINT", "https://chatgpt.com/backend-api/codex/responses"
+)
+CODEX_SUBSCRIPTION_ORIGINATOR = _env_str("CODEX_SUBSCRIPTION_ORIGINATOR", "openworker")
+# Public OpenAI Codex clients send this product marker on ChatGPT backend calls.
+CODEX_SUBSCRIPTION_PRODUCT_SKU = "codex"
+
 # OAuth domain for PKCE login / token exchange.
 CODEX_AUTH_DOMAIN = _env_str("CODEX_AUTH_DOMAIN", "auth.openai.com")
 

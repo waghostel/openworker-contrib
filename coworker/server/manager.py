@@ -1577,12 +1577,18 @@ class SessionManager:
         non-secret field values (e.g. the Ollama base URL) ARE returned so the form can prefill.
         """
         out: list[dict[str, Any]] = []
+        codex_st_status: Optional[dict[str, Any]] = None
         for d in provider_descriptors():
             profile = self.secrets.get(f"provider:{d.name}") or {}
             if d.name == "openai-codex":
                 configured = self._provider_configured(d.name)
                 from ..providers.codex_auth import status as codex_status_fn
                 codex_st = codex_status_fn(self.secrets)
+                codex_st = dict(codex_st)
+                selected_codex_model = self.model.split(":", 1)[-1]
+                codex_st["model_ready"] = bool(codex_st.get("model_ready")) and (
+                    codex_st.get("verified_model") == selected_codex_model
+                )
                 codex_st_status = codex_st.get("status", "signed_out")
             elif d.needs_key:
                 if d.name in ("opencode", "opencode_go"):
@@ -1700,6 +1706,12 @@ class SessionManager:
         topped up with the compat-vendor extras the matrix doesn't vouch for."""
         if name == "ollama":
             return [m.split(":", 1)[-1] for m in self._ollama_models()]
+        if name == "openai-codex":
+            from ..providers.codex_auth import status as codex_status
+
+            verified = codex_status(self.secrets).get("verified_models") or []
+            if verified:
+                return [model for model in verified if isinstance(model, str)]
         from ..providers.matrix import models_for_provider
 
         return list(
@@ -1832,10 +1844,15 @@ class SessionManager:
         if d is None:
             return {"ok": False, "error": f"unknown provider: {name}"}
         if name == "openai-codex":
-            from ..providers.codex_auth import status as codex_status
+            from ..providers.codex_auth import status as codex_status, access_token as codex_token
             st = codex_status(self.secrets)
             if not st.get("signed_in"):
                 return {"ok": False, "error": "Not signed in to ChatGPT/Codex OAuth."}
+            if not codex_token(self.secrets):
+                return {"ok": False, "error": "Codex OAuth token is not currently valid."}
+            selected = self.model.split(":", 1)[-1]
+            if not st.get("model_ready") or st.get("verified_model") != selected:
+                return {"ok": False, "error": "Codex transport is signed in but this model is not verified."}
             return {"ok": True}
         fields = fields or {}
         profile = self.secrets.get(f"provider:{name}") or {}
@@ -2040,15 +2057,38 @@ class SessionManager:
             provider = self._model_provider(m)
             if provider == "ollama":
                 return self._ollama_alive()
+            if provider == "openai-codex":
+                from ..providers.codex_auth import status as codex_status
+
+                verified = codex_status(self.secrets).get("verified_models") or []
+                return m.split(":", 1)[-1] in verified
             return self._provider_configured(provider)
 
+        model_provider = self._model_provider(self.model)
         selectable = [m for m in self._curated_models() if _selectable(m)]
-        if self.model not in selectable:
+        # An OAuth sign-in is not entitlement evidence. Keep an unverified Codex
+        # preference visible as the selected value, but do not expose it as a
+        # selectable/ready catalog entry until a completed transport proves it.
+        if self.model not in selectable and model_provider != "openai-codex":
             selectable.insert(0, self.model)
         from ..providers.matrix import model_context_windows, model_labels
 
+        codex_state: dict[str, Any] = {}
+        if model_provider == "openai-codex":
+            from ..providers.codex_auth import status as codex_status
+
+            codex_state = codex_status(self.secrets)
+            model_ready = bool(codex_state.get("model_ready")) and (
+                codex_state.get("verified_model") == self.model.split(":", 1)[-1]
+            )
+        else:
+            model_ready = self._provider_configured(model_provider)
+
+        codex_status_payload = (
+            codex_state if model_provider == "openai-codex" else {}
+        )
         return {
-            "provider": "openai",
+            "provider": model_provider,
             "model": self.model,
             "models": selectable,
             # Curated-matrix display names ({full id → "GLM-5.2 · via Together"}) so every
@@ -2061,7 +2101,8 @@ class SessionManager:
             # Provider-agnostic "can this default model actually run?" — true when the default
             # model's provider is configured (any provider, not just OpenAI). Drives the GUI's
             # "No model connected" composer chip and the onboarding Skip warning.
-            "model_ready": self._provider_configured(self._model_provider(self.model)),
+            "model_ready": model_ready,
+            "signed_in": bool(codex_status_payload.get("signed_in")),
             "source": "env" if env_key else ("store" if stored else None),
             "onboarded": bool(self._prefs.get("onboarded")),
             "experimental_connectors": experimental_enabled(self.secrets),

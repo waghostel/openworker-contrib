@@ -25,9 +25,46 @@ import httpx
 
 from .base import AssistantTurn, ModelCapabilities, ProviderClient, StreamChunk, ToolCall
 from .capabilities import capabilities_for
-from .codex_config import CODEX_RESPONSES_ENDPOINT
+from .codex_config import (CODEX_RESPONSES_ENDPOINT, CODEX_SUBSCRIPTION_ENDPOINT,
+                            CODEX_SUBSCRIPTION_ORIGINATOR, CODEX_SUBSCRIPTION_PRODUCT_SKU,
+                            CODEX_TRANSPORT)
 
 logger = logging.getLogger("coworker.codex_provider")
+
+
+class CodexUpstreamError(RuntimeError):
+    """Safe, machine-classifiable upstream failure (without response secrets)."""
+
+    def __init__(self, category: str, message: str) -> None:
+        self.category = category
+        self.code = category
+        super().__init__(message)
+
+
+def _notify_transport_error(
+    callback: Optional[Callable[[str], None]], error: CodexUpstreamError
+) -> None:
+    if callback is None:
+        return
+    try:
+        callback(error.category)
+    except Exception:
+        logger.error("Codex transport error status storage failed")
+
+
+def _error_category(status_code: int, body: str) -> str:
+    text = body.lower()
+    if status_code in (401, 403) or any(x in text for x in ("invalid token", "invalid_token", "token expired", "unauthorized")):
+        return "invalid_token"
+    if any(x in text for x in ("quota", "rate limit", "usage limit")):
+        return "quota"
+    if any(x in text for x in ("entitlement", "not entitled", "model access")):
+        return "entitlement"
+    if any(x in text for x in ("unsupported", "not supported", "unknown parameter")):
+        return "unsupported_feature"
+    if any(x in text for x in ("incomplete", "incomplete_details")):
+        return "incomplete"
+    return "upstream"
 
 
 # Common patterns to redact from upstream error messages to avoid leaking secrets.
@@ -38,8 +75,10 @@ _SENSITIVE_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"access_token[=:]\s*\S+", re.IGNORECASE), "<REDACTED>"),
     (re.compile(r"refresh_token[=:]\s*\S+", re.IGNORECASE), "<REDACTED>"),
     (re.compile(r"id_token[=:]\s*\S+", re.IGNORECASE), "<REDACTED>"),
+    (re.compile(r"(?:code|state)[=:]\s*[^&\s]+", re.IGNORECASE), "<REDACTED>"),
     (re.compile(r"api[_-]?key[=:]\s*\S+", re.IGNORECASE), "<REDACTED>"),
     (re.compile(r"eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+"), "<REDACTED>"),
+    (re.compile(r"([?&](?:code|state)=)[^&#\s]+", re.IGNORECASE), r"\1<REDACTED>"),
     # JSON format: preserve the key, redact the string value
     (
         re.compile(r'"((?:refresh_token|id_token|access_token))"\s*:\s*"[^"]*"'),
@@ -93,7 +132,9 @@ def _redact_sensitive(text: str) -> str:
 # server. Only use custom endpoints you fully trust.
 
 
-def _validate_endpoint(url: str) -> None:
+def _validate_endpoint(
+    url: str, *, transport: str = "responses", allowed_hosts: Optional[set[str]] = None
+) -> None:
     """Validate that *url* is a safe HTTPS endpoint for sending OAuth bearer tokens.
 
     Raises ``ValueError`` with a descriptive message if the URL is insecure or
@@ -120,8 +161,15 @@ def _validate_endpoint(url: str) -> None:
     # Only api.openai.com and any host from the CODEX_API_BASE env var are in
     # the default allowlist.  Unknown hosts are rejected by default; set
     # CODEX_API_BASE to opt in.
-    _ALLOWED_HOSTS: set[str] = {"api.openai.com"}
-    custom_base = os.environ.get("CODEX_API_BASE", "")
+    custom_base = os.environ.get(
+        "CODEX_SUBSCRIPTION_ENDPOINT" if transport == "subscription" else "CODEX_API_BASE",
+        "",
+    )
+    _ALLOWED_HOSTS: set[str] = set()
+    if transport != "subscription":
+        _ALLOWED_HOSTS.add("api.openai.com")
+    if allowed_hosts:
+        _ALLOWED_HOSTS.update(allowed_hosts)
     if custom_base:
         try:
             custom_parsed = urllib.parse.urlparse(custom_base)
@@ -132,7 +180,7 @@ def _validate_endpoint(url: str) -> None:
     if hostname not in _ALLOWED_HOSTS:
         raise ValueError(
             f"Untrusted endpoint host: {hostname!r}. "
-            f"Set CODEX_API_BASE env var to opt in. "
+            f"Set the explicit {('CODEX_SUBSCRIPTION_ENDPOINT' if transport == 'subscription' else 'CODEX_API_BASE')} env var to opt in. "
             f"Allowed hosts: {sorted(_ALLOWED_HOSTS)}"
         )
 _DEFAULT_HTTP_TIMEOUT = 120
@@ -174,35 +222,122 @@ class CodexProvider(ProviderClient):
 
     def __init__(
         self,
-        token_resolver: Callable[[], Optional[str]],
+        token_resolver: Callable[[], Any],
         *,
         default_model: str = "chatgpt-4o",
         base_url: str = CODEX_RESPONSES_ENDPOINT,
         codex_clear_token: Optional[Callable[[], None]] = None,
+        on_transport_success: Optional[Callable[..., None]] = None,
+        on_transport_error: Optional[Callable[[str], None]] = None,
+        transport: str = CODEX_TRANSPORT,
+        account_id: Optional[str] = None,
+        account_id_resolver: Optional[Callable[[], Optional[str]]] = None,
+        allowed_base_hosts: Optional[set[str]] = None,
+        subscription_endpoint: Optional[str] = None,
+        subscription_originator: str = CODEX_SUBSCRIPTION_ORIGINATOR,
     ) -> None:
         self._token_resolver = token_resolver
         self.default_model = default_model
         self._base_url = base_url.rstrip("/")
+        self._transport = transport.lower()
+        self._account_id = account_id
+        self._account_id_resolver = account_id_resolver
+        self._subscription_endpoint = (subscription_endpoint or CODEX_SUBSCRIPTION_ENDPOINT).rstrip("/")
+        self._subscription_originator = subscription_originator
         # Security: require HTTPS to avoid leaking OAuth tokens over plaintext.
-        _validate_endpoint(self._base_url)
+        _validate_endpoint(self._base_url, allowed_hosts=allowed_base_hosts)
+        if self._transport == "subscription":
+            explicit_host = None
+            if subscription_endpoint is not None:
+                explicit_host = urllib.parse.urlparse(self._subscription_endpoint).hostname
+            default_subscription = (
+                subscription_endpoint is None
+                and not os.environ.get("CODEX_SUBSCRIPTION_ENDPOINT", "").strip()
+            )
+            _validate_endpoint(
+                self._subscription_endpoint,
+                transport="subscription",
+                allowed_hosts=(
+                    {"chatgpt.com"}
+                    if default_subscription
+                    else ({explicit_host} if explicit_host else None)
+                ),
+            )
         # Optional callable to force-clear the stored token expiry so the next
         # resolve triggers a refresh. Used internally for 401 retry.
         self._codex_clear_token = codex_clear_token or (lambda: None)
+        self._on_transport_success: Callable[..., None] = (
+            on_transport_success or (lambda _model, _revision=None: None)
+        )
+        self._on_transport_error = on_transport_error
 
-    def _resolve_token(self) -> str:
-        token = self._token_resolver()
+    def _resolve_credentials(self) -> tuple[str, int, Optional[str]]:
+        resolved = self._token_resolver()
+        revision = 0
+        identity: Optional[str] = None
+        token = resolved
+        if isinstance(resolved, tuple):
+            token = resolved[0]
+            if len(resolved) > 1:
+                revision = resolved[1]
+            if len(resolved) > 2:
+                identity = resolved[2]
         if not token:
             raise RuntimeError(
                 "Codex OAuth token unavailable — sign in to a ChatGPT/Codex account "
                 "in Settings → Models."
             )
-        return token
+        return token, int(revision or 0), identity
 
-    def _headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self._resolve_token()}",
+    def _resolve_token(self) -> str:
+        return self._resolve_credentials()[0]
+
+    def _headers(self, token: Optional[str] = None) -> dict[str, str]:
+        if token is None:
+            token = self._resolve_token()
+        headers = {
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
+        if self._transport == "subscription":
+            headers["Originator"] = self._subscription_originator
+            headers["OAI-Product-Sku"] = CODEX_SUBSCRIPTION_PRODUCT_SKU
+            account_id = self._account_id_resolver() if self._account_id_resolver else self._account_id
+            if account_id:
+                headers["ChatGPT-Account-Id"] = account_id
+        return headers
+
+    def _endpoint(self) -> str:
+        return self._subscription_endpoint if self._transport == "subscription" else self._base_url
+
+    def _transport_succeeded(
+        self, model: str, revision: int, identity: Optional[str]
+    ) -> None:
+        try:
+            self._on_transport_success(model, revision, identity)
+        except TypeError:
+            # Preserve direct unit-test and third-party constructor compatibility.
+            try:
+                self._on_transport_success(model, revision)
+            except TypeError:
+                self._on_transport_success(model)
+
+    def _body(self, model: str, input_items: list[dict[str, Any]], instructions: Optional[str],
+              tools: Optional[list[dict[str, Any]]], settings: dict[str, Any], stream: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": model, "input": input_items, **_codex_settings(settings)}
+        if self._transport == "subscription":
+            body["store"] = False
+        if stream:
+            body["stream"] = True
+        if instructions:
+            body["instructions"] = instructions
+        tool_schemas = self._tool_schemas(tools)
+        if tool_schemas:
+            body["tools"] = tool_schemas
+        converted = self._convert_tool_choice(settings.get("tool_choice"))
+        if converted:
+            body["tool_choice"] = converted
+        return body
 
     # -- message conversion --------------------------------------------------
 
@@ -315,25 +450,14 @@ class CodexProvider(ProviderClient):
     ) -> AssistantTurn:
         instructions = _extract_instructions(messages)
         input_items = self._messages_to_input(messages)
-        body: dict[str, Any] = {
-            "model": model,
-            "input": input_items,
-            **_codex_settings(settings),
-        }
-        if instructions:
-            body["instructions"] = instructions
-        tool_schemas = self._tool_schemas(tools)
-        if tool_schemas:
-            body["tools"] = tool_schemas
-        tool_choice = settings.pop("tool_choice", None)
-        converted = self._convert_tool_choice(tool_choice)
-        if converted:
-            body["tool_choice"] = converted
+        body = self._body(model, input_items, instructions, tools, settings, False)
+
+        token, revision, identity = self._resolve_credentials()
 
         def _do_request() -> httpx.Response:
             return httpx.post(
-                f"{self._base_url}",
-                headers=self._headers(),
+                self._endpoint(),
+                headers=self._headers(token),
                 json=body,
                 timeout=_DEFAULT_HTTP_TIMEOUT,
                 follow_redirects=False,
@@ -344,21 +468,38 @@ class CodexProvider(ProviderClient):
             # Force-clear the token expiry so the next resolve triggers a
             # refresh, then retry exactly once.
             self._codex_clear_token()
+            token, revision, identity = self._resolve_credentials()
             resp = _do_request()
             if resp.status_code == 401:
-                raise RuntimeError("Codex OAuth token expired or invalid — sign in again.")
+                error = CodexUpstreamError("invalid_token", "Codex OAuth token expired or invalid — sign in again.")
+                _notify_transport_error(self._on_transport_error, error)
+                raise error
         if resp.status_code != 200:
             logger.debug("Codex Responses API error body: %s", _redact_sensitive(resp.text))
-            raise RuntimeError(
-                f"Codex Responses API error (HTTP {resp.status_code})"
+            error = CodexUpstreamError(
+                _error_category(resp.status_code, resp.text),
+                f"Codex Responses API error (HTTP {resp.status_code})",
             )
+            _notify_transport_error(self._on_transport_error, error)
+            raise error
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except (ValueError, TypeError):
+            error = CodexUpstreamError("upstream", "Codex Responses API returned invalid JSON")
+            _notify_transport_error(self._on_transport_error, error)
+            raise error
         if not isinstance(data, dict):
-            raise RuntimeError(
-                f"Codex Responses API returned non-dict response (type={type(data).__name__})"
-            )
-        return _parse_response(data)
+            error = CodexUpstreamError("upstream", "Codex Responses API returned an invalid response")
+            _notify_transport_error(self._on_transport_error, error)
+            raise error
+        try:
+            turn = _parse_response(data)
+        except CodexUpstreamError as error:
+            _notify_transport_error(self._on_transport_error, error)
+            raise
+        self._transport_succeeded(model, revision, identity)
+        return turn
 
     def stream(
         self,
@@ -370,32 +511,19 @@ class CodexProvider(ProviderClient):
     ):
         instructions = _extract_instructions(messages)
         input_items = self._messages_to_input(messages)
-        body: dict[str, Any] = {
-            "model": model,
-            "input": input_items,
-            "stream": True,
-            **_codex_settings(settings),
-        }
-        if instructions:
-            body["instructions"] = instructions
-        tool_schemas = self._tool_schemas(tools)
-        if tool_schemas:
-            body["tools"] = tool_schemas
-        tool_choice = settings.pop("tool_choice", None)
-        converted = self._convert_tool_choice(tool_choice)
-        if converted:
-            body["tool_choice"] = converted
+        body = self._body(model, input_items, instructions, tools, settings, True)
 
         with httpx.Client(timeout=_DEFAULT_HTTP_TIMEOUT, follow_redirects=False) as client:
             # Keep each response inside its context manager.  In particular, do
             # not use ``client.post`` here: that buffers the complete SSE body
             # before the first chunk can reach the engine, and can leave an
             # abandoned response alive when a consumer cancels the generator.
+            token, revision, identity = self._resolve_credentials()
             for attempt in range(2):
                 with client.stream(
                     "POST",
-                    f"{self._base_url}",
-                    headers=self._headers(),
+                    self._endpoint(),
+                    headers=self._headers(token),
                     json=body,
                 ) as response:
                     if response.status_code == 401:
@@ -404,20 +532,26 @@ class CodexProvider(ProviderClient):
                             # Force-clear the token expiry so the next resolve
                             # triggers a refresh, then retry exactly once.
                             self._codex_clear_token()
+                            token, revision, identity = self._resolve_credentials()
                             continue
-                        raise RuntimeError(
-                            "Codex OAuth token expired or invalid — sign in again."
-                        )
+                        error = CodexUpstreamError("invalid_token", "Codex OAuth token expired or invalid — sign in again.")
+                        _notify_transport_error(self._on_transport_error, error)
+                        raise error
                     if response.status_code != 200:
                         logger.debug("Codex Responses API error body: %s", _redact_sensitive(response.text))
-                        raise RuntimeError(
-                            f"Codex Responses API error (HTTP {response.status_code})"
-                        )
+                        error = CodexUpstreamError(_error_category(response.status_code, response.text), "Codex upstream request failed")
+                        _notify_transport_error(self._on_transport_error, error)
+                        raise error
 
                     # iter_lines() is consumed while the response context is
                     # open, so timeout, disconnect, and generator cancellation
                     # all unwind through httpx's response/client cleanup.
-                    yield from _parse_stream(response.iter_lines())
+                    try:
+                        yield from _parse_stream(response.iter_lines())
+                    except CodexUpstreamError as error:
+                        _notify_transport_error(self._on_transport_error, error)
+                        raise
+                    self._transport_succeeded(model, revision, identity)
                     return
 
 
@@ -599,11 +733,18 @@ def _parse_response(data: dict[str, Any]) -> AssistantTurn:
             )
 
     status = data.get("status", "completed")
-    if status == "incomplete":
+    if status != "completed":
+        if status == "failed":
+            raise CodexUpstreamError(
+                _error_category(502, json.dumps(data.get("error", {}))),
+                "Codex response failed",
+            )
         incomplete = data.get("incomplete_details")
         if not isinstance(incomplete, dict):
             incomplete = {}
-        finish_reason = incomplete.get("reason", "incomplete")
+        raise CodexUpstreamError(
+            _error_category(502, json.dumps(data)), "Codex response incomplete"
+        )
 
     extras: dict[str, Any] = {}
     if "id" in data:
@@ -651,6 +792,7 @@ def _parse_stream(lines) -> Any:
     (see ``_RESPONSES_API_EVENT_PREFIX``).
     """
     text_parts: list[str] = []
+    saw_completed = False
     reasoning_parts: list[str] = []
     # Track function calls by output index for correct ordering.
     tool_accum: dict[int, dict[str, str]] = {}
@@ -855,20 +997,19 @@ def _parse_stream(lines) -> Any:
 
         elif etype == "completed":
             # Metadata (id/model/usage/status) lives in a nested "response" key.
-            resp = event.get("response", event)
-            if not isinstance(resp, dict):
-                resp = {}
-            status = resp.get("status", "completed")
-            if status == "incomplete":
-                incomplete = resp.get("incomplete_details", {})
-                if not isinstance(incomplete, dict):
-                    incomplete = {}
-                finish_reason = incomplete.get("reason", "incomplete")
-            elif status == "failed":
-                error = resp.get("error", {})
-                if not isinstance(error, dict):
-                    error = {}
-                finish_reason = f"error: {error.get('code', 'unknown')}"
+            raw_resp = event.get("response")
+            resp = raw_resp if isinstance(raw_resp, dict) else event
+            if not isinstance(resp, dict) or resp.get("status") != "completed":
+                status = resp.get("status") if isinstance(resp, dict) else "malformed"
+                if status == "failed":
+                    error = resp.get("error", {})
+                    if not isinstance(error, dict):
+                        error = {}
+                    raise CodexUpstreamError(_error_category(502, json.dumps(error)), "Codex stream failed")
+                if status == "incomplete":
+                    raise CodexUpstreamError(_error_category(502, json.dumps(resp)), "Codex stream incomplete")
+                raise CodexUpstreamError("upstream", "Codex stream did not complete")
+            saw_completed = True
             if "id" in resp:
                 extras["id"] = resp["id"]
             if "model" in resp:
@@ -877,7 +1018,13 @@ def _parse_stream(lines) -> Any:
                 extras["usage"] = resp["usage"]
 
         elif etype == "error":
-            raise RuntimeError(f"Codex stream error: {event.get('message', 'unknown')}")
+            raise CodexUpstreamError(
+                _error_category(502, str(event.get("code", "")) + " " + str(event.get("message", ""))),
+                "Codex stream reported an upstream error",
+            )
+
+    if not saw_completed:
+        raise CodexUpstreamError("upstream", "Codex stream ended before completion")
 
     # Build tool calls in output index order (integer sort).
     tool_calls = []

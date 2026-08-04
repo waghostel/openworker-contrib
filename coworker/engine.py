@@ -376,10 +376,13 @@ class TurnEngine:
                 if streamed or streamed_reasoning:
                     self.messages.append(_assistant_message(_partial_turn()))
                 friendly = friendly_model_error(self.model, exc)
+                safe_category = getattr(exc, "category", None)
                 payload = {
                     "error": friendly or str(exc),
-                    "error_type": type(exc).__name__,
+                    "error_type": safe_category or type(exc).__name__,
                 }
+                if safe_category:
+                    payload["error_category"] = safe_category
                 if friendly:
                     payload["raw"] = str(exc)
                 self._append_notice("error", friendly or str(exc))

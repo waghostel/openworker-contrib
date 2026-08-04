@@ -17,11 +17,59 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
 _REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _IS_WINDOWS = sys.platform == "win32"
+
+
+@contextmanager
+def _process_file_lock(path: Path, timeout: float = 10.0):
+    """Serialize credential read/modify/write operations across processes.
+
+    The lock file contains no secrets and is deliberately separate from the JSON
+    file so atomic replacement of the latter cannot invalidate the lock.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+    try:
+        deadline = time.monotonic() + timeout
+        if _IS_WINDOWS:
+            import msvcrt
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out acquiring secret store lock")
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out acquiring secret store lock")
+                    time.sleep(0.05)
+        yield
+    finally:
+        try:
+            if _IS_WINDOWS:
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 def state_dir() -> Path:
@@ -129,12 +177,51 @@ class SecretStore:
     def __init__(self, path: Optional[str | Path] = None) -> None:
         self.path = Path(path).expanduser() if path else state_dir() / "secrets.json"
         self._dotenv_path = self.path.parent / ".env"
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._transaction = threading.local()
+
+    @contextmanager
+    def transaction(self, *, timeout: float = 10.0):
+        """Hold the in-process and OS store locks across a read/modify/write.
+
+        The transaction store is thread-local and re-entrant: nested ``get``,
+        ``put`` and ``transaction`` calls reuse the already-held locks instead
+        of attempting to lock the same OS file again.
+        """
+        depth = getattr(self._transaction, "depth", 0)
+        if depth:
+            self._transaction.depth = depth + 1
+            try:
+                yield self._transaction.store
+            finally:
+                self._transaction.depth -= 1
+            return
+
+        if not self._lock.acquire(timeout=timeout):
+            raise TimeoutError("timed out acquiring secret store lock")
+        try:
+            with _process_file_lock(self.path, timeout=timeout):
+                self._transaction.depth = 1
+                self._transaction.store = self._read()
+                try:
+                    yield self._transaction.store
+                    self._write(self._transaction.store)
+                finally:
+                    self._transaction.depth = 0
+                    self._transaction.store = None
+        finally:
+            self._lock.release()
+
+    def transact(self, callback):
+        """Run *callback* inside :meth:`transaction` and return its result."""
+        with self.transaction() as store:
+            return callback(store)
 
     # -- reads ------------------------------------------------------------------
     def get(self, profile: str) -> Optional[dict[str, Any]]:
         """Return a profile with `${VAR}` refs resolved, or None if absent."""
-        data = self._read().get(profile)
+        tx_store = getattr(self._transaction, "store", None)
+        data = (tx_store if tx_store is not None else self._read()).get(profile)
         if data is None:
             return None
         return self.resolve(data)
@@ -162,7 +249,8 @@ class SecretStore:
     def status(self) -> list[dict[str, Any]]:
         """Profile metadata only — **never** the secret values themselves."""
         out: list[dict[str, Any]] = []
-        for profile, data in self._read().items():
+        tx_store = getattr(self._transaction, "store", None)
+        for profile, data in (tx_store if tx_store is not None else self._read()).items():
             data = data if isinstance(data, dict) else {}
             expires = data.get("expires")
             expired = isinstance(expires, (int, float)) and expires < time.time()
@@ -178,13 +266,23 @@ class SecretStore:
 
     # -- writes -----------------------------------------------------------------
     def put(self, profile: str, data: dict[str, Any]) -> None:
-        with self._lock:
+        tx_store = getattr(self._transaction, "store", None)
+        if tx_store is not None:
+            tx_store[profile] = data
+            return
+        with self._lock, _process_file_lock(self.path):
             store = self._read()
             store[profile] = data
             self._write(store)
 
     def delete(self, profile: str) -> bool:
-        with self._lock:
+        tx_store = getattr(self._transaction, "store", None)
+        if tx_store is not None:
+            if profile not in tx_store:
+                return False
+            del tx_store[profile]
+            return True
+        with self._lock, _process_file_lock(self.path):
             store = self._read()
             if profile not in store:
                 return False
