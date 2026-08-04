@@ -9,6 +9,8 @@ import json
 import base64
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -29,13 +31,18 @@ from coworker.providers.codex_auth import (
     _refresh_states,
     _store_tokens,
     access_token,
+    access_token_with_revision,
     begin_login,
     clear_token,
     complete_login,
     logout,
+    mark_transport_verified,
+    mark_transport_error,
+    _get_refresh_state,
     status,
 )
 from coworker.providers.codex_provider import (
+    CodexUpstreamError,
     _assistant_items,
     _extract_instructions,
     _parse_response,
@@ -43,6 +50,7 @@ from coworker.providers.codex_provider import (
     _tool_result_item,
     _user_content,
     _validate_endpoint,
+    _error_category,
 )
 from coworker.secrets import SecretStore
 
@@ -74,12 +82,357 @@ def test_auth_store_and_status():
     assert st["expired"] is False
 
 
+def test_refresh_rotation_is_serialized_across_independent_processes(tmp_path):
+    """Two real Python processes must not submit the same rotating refresh token."""
+    state = tmp_path / "state"
+    state.mkdir()
+    calls = tmp_path / "refresh-calls.log"
+    release = tmp_path / "release-refresh"
+    store = SecretStore(state / "secrets.json")
+    store.put(
+        "provider:openai-codex",
+        {
+            "type": "oauth",
+            "access_token": "expired-access",
+            "refresh_token": "rotating-refresh",
+            "expires": time.time() - 10,
+            "credential_revision": 1,
+        },
+    )
+    child = r'''
+import os
+from types import SimpleNamespace
+import httpx
+
+def fake_post(*args, **kwargs):
+    with open(os.environ["CODEX_TEST_CALLS"], "a", encoding="utf-8") as f:
+        f.write("refresh\n")
+    # Keep the first process inside the refresh transaction while the second
+    # process is forced to contend for the same rotating-token lock.
+    while not os.path.exists(os.environ["CODEX_TEST_RELEASE"]):
+        import time
+        time.sleep(0.05)
+    return SimpleNamespace(
+        status_code=200,
+        json=lambda: {"access_token": "rotated-access", "refresh_token": "rotated-refresh", "expires_in": 3600},
+    )
+
+httpx.post = fake_post
+from coworker.secrets import SecretStore
+from coworker.providers.codex_auth import access_token
+assert access_token(SecretStore())
+'''
+    env = os.environ.copy()
+    env["COWORKER_STATE_DIR"] = str(state)
+    env["CODEX_TEST_CALLS"] = str(calls)
+    env["CODEX_TEST_RELEASE"] = str(release)
+    env["PYTHONPATH"] = os.getcwd() + os.pathsep + env.get("PYTHONPATH", "")
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", child],
+            cwd=os.getcwd(),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    deadline = time.time() + 10
+    while not calls.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert calls.exists()
+    time.sleep(0.5)
+    release.touch()
+    results = [p.communicate(timeout=30) for p in processes]
+    assert all(p.returncode == 0 for p in processes), [stderr for _, stderr in results]
+    assert calls.read_text(encoding="utf-8").splitlines() == ["refresh"]
+    assert store.get("provider:openai-codex")["refresh_token"] == "rotated-refresh"
+
+
+def test_transport_readiness_requires_successful_model_request():
+    secrets = SecretStore()
+    _store_tokens(secrets, {"access_token": "tok_ready", "expires_in": 3600})
+
+    before = status(secrets)
+    assert before["signed_in"] is True
+    assert before["model_ready"] is False
+    assert before["transport_status"] == "unverified"
+
+    mark_transport_verified(secrets, "chatgpt-4o")
+    after = status(secrets)
+    assert after["model_ready"] is True
+    assert after["transport_status"] == "verified"
+    assert after["verified_models"] == ["chatgpt-4o"]
+
+
+def test_transport_callback_identity_blocks_logout_relogin_stale_revision(tmp_path):
+    secrets = SecretStore(tmp_path / "secrets.json")
+    _store_tokens(secrets, {"access_token": "old", "expires_in": 3600})
+    old = secrets.get("provider:openai-codex")
+    old_revision = old["credential_revision"]
+    old_identity = old["credential_identity"]
+    logout(secrets)
+    _store_tokens(secrets, {"access_token": "new", "expires_in": 3600})
+    refresh_state = _get_refresh_state(_canonical_profile_key(secrets))
+    with refresh_state.cond:
+        refresh_state.invalidated = False
+        refresh_state.refresh_allowed = True
+    current = secrets.get("provider:openai-codex")
+    assert current["credential_revision"] == old_revision
+    assert current["credential_identity"] != old_identity
+
+    mark_transport_verified(secrets, "chatgpt-4o", old_revision, old_identity)
+    assert status(secrets).get("model_ready") is not True
+    assert "transport_verified" not in (secrets.get("provider:openai-codex") or {})
+
+    mark_transport_verified(
+        secrets,
+        "chatgpt-4o",
+        current["credential_revision"],
+        current["credential_identity"],
+    )
+    assert status(secrets)["model_ready"] is True
+
+
+def test_transport_readiness_rejects_stale_or_unselected_evidence():
+    secrets = SecretStore()
+    _store_tokens(secrets, {"access_token": "tok_ready", "expires_in": 3600})
+    profile = secrets.get("provider:openai-codex")
+    profile.update({"transport_verified": True, "verified_model": "chatgpt-4o", "verified_models": ["other-model"]})
+    secrets.put("provider:openai-codex", profile)
+    assert status(secrets).get("model_ready") is not True
+    profile["verified_models"] = ["chatgpt-4o"]
+    profile["expires"] = time.time() - 1
+    secrets.put("provider:openai-codex", profile)
+    assert status(secrets).get("model_ready") is not True
+
+
+@pytest.mark.parametrize("body,category", [
+    ("invalid token", "invalid_token"),
+    ("model entitlement required", "entitlement"),
+    ("quota exceeded", "quota"),
+    ("unsupported parameter", "unsupported_feature"),
+])
+def test_upstream_error_categories(body, category):
+    assert _error_category(400, body) == category
+
+
+def test_mark_transport_error_validates_and_redacts_storage(tmp_path):
+    secrets = SecretStore(tmp_path / "secrets.json")
+    _store_tokens(secrets, {"access_token": "stored-secret", "expires_in": 3600})
+    mark_transport_error(secrets, "quota")
+    profile = secrets.get("provider:openai-codex")
+    assert profile["last_error_category"] == "quota"
+    assert isinstance(profile["last_error_at"], str)
+    mark_transport_error(secrets, "raw upstream token stored-secret")
+    assert secrets.get("provider:openai-codex")["last_error_category"] == "quota"
+    assert "stored-secret" not in str(status(secrets))
+    assert status(secrets)["last_error_category"] == "quota"
+
+
+def test_access_token_and_revision_are_read_in_one_transaction(tmp_path):
+    secrets = SecretStore(tmp_path / "secrets.json")
+    _store_tokens(secrets, {"access_token": "tok_atomic", "expires_in": 3600})
+    with patch.object(secrets, "transaction", wraps=secrets.transaction) as transaction:
+        token, revision, identity = access_token_with_revision(secrets)
+        assert token == "tok_atomic"
+        assert revision == 1
+        assert identity
+    transaction.assert_called_once()
+
+
+def test_account_id_requires_explicit_upstream_field(tmp_path):
+    from coworker.providers.registry import build_provider_client
+
+    secrets = SecretStore(tmp_path / "secrets.json")
+    id_token = (
+        "eyJhbGciOiJub25lIn0."
+        + base64.urlsafe_b64encode(json.dumps({"email": "private@example.invalid", "sub": "subject-secret"}).encode()).decode().rstrip("=")
+        + ".sig"
+    )
+    _store_tokens(secrets, {"access_token": "tok_account", "id_token": id_token, "expires_in": 3600})
+    profile = secrets.get("provider:openai-codex")
+    assert profile["account"] == "private@example.invalid"
+    assert "account_id" not in profile
+    _store_tokens(secrets, {"access_token": "tok_account_2", "accountId": "acct-explicit", "expires_in": 3600})
+    assert secrets.get("provider:openai-codex")["account_id"] == "acct-explicit"
+    provider = build_provider_client("openai-codex", {"account_id": "acct-explicit"}, secrets)
+    assert provider._account_id == "acct-explicit"
+
+    nested_id_token = (
+        "eyJhbGciOiJub25lIn0."
+        + base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": "acct-nested",
+                        "chatgpt_plan_type": "plus",
+                        "chatgpt_user_id": "user-nested",
+                    }
+                }
+            ).encode()
+        ).decode().rstrip("=")
+        + ".sig"
+    )
+    _store_tokens(
+        secrets,
+        {"access_token": "tok_account_3", "id_token": nested_id_token, "expires_in": 3600},
+    )
+    nested = secrets.get("provider:openai-codex")
+    assert nested["account_id"] == "acct-nested"
+    assert nested["plan_type"] == "plus"
+    assert nested["user_id"] == "user-nested"
+
+
 def test_auth_logout():
     secrets = SecretStore()
     _store_tokens(secrets, {"access_token": "tok_abc", "expires_in": 3600})
     assert status(secrets)["signed_in"] is True
     logout(secrets)
     assert status(secrets)["signed_in"] is False
+
+
+def test_subscription_request_capture_and_public_mode_exclusion():
+    captured = {}
+    response = httpx.Response(
+        200,
+        json={"id": "r", "status": "completed", "output": []},
+    )
+
+    def capture(url, **kwargs):
+        captured.update({"url": url, **kwargs})
+        return response
+
+    provider = CodexProvider(
+        token_resolver=lambda: ("subscription-token", 7),
+        transport="subscription",
+        subscription_endpoint="https://subscription.example.test/backend-api/codex/responses",
+        subscription_originator="test-originator",
+        account_id="acct-123",
+    )
+    with patch("coworker.providers.codex_provider.httpx.post", side_effect=capture):
+        provider.complete(model="chatgpt-4o", messages=[])
+    assert captured["url"] == "https://subscription.example.test/backend-api/codex/responses"
+    assert captured["headers"]["Originator"] == "test-originator"
+    assert captured["headers"]["OAI-Product-Sku"] == "codex"
+    assert captured["headers"]["ChatGPT-Account-Id"] == "acct-123"
+    assert captured["json"]["store"] is False
+    captured.clear()
+    public = CodexProvider(token_resolver=lambda: "public-token")
+    with patch("coworker.providers.codex_provider.httpx.post", side_effect=capture):
+        public.complete(model="chatgpt-4o", messages=[])
+    assert "Originator" not in captured["headers"]
+    assert "OAI-Product-Sku" not in captured["headers"]
+    assert "ChatGPT-Account-Id" not in captured["headers"]
+    assert "store" not in captured["json"]
+    with pytest.raises(ValueError, match="Untrusted endpoint host"):
+        CodexProvider(
+            token_resolver=lambda: "token",
+            base_url="https://subscription.example.test/responses",
+        )
+
+
+def test_subscription_stream_request_contract_includes_subscription_fields():
+    captured = {}
+
+    class ResponseContext:
+        def __enter__(self):
+            return httpx.Response(
+                200,
+                content=(b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                         b'data: [DONE]\n\n'),
+            )
+
+        def __exit__(self, *args):
+            return False
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            captured.update(url=url, **kwargs)
+            return ResponseContext()
+
+    provider = CodexProvider(
+        token_resolver=lambda: "subscription-token",
+        transport="subscription",
+        subscription_endpoint="https://subscription.example.test/backend-api/codex/responses",
+        account_id="acct-123",
+    )
+    with patch("coworker.providers.codex_provider.httpx.Client", return_value=Client()):
+        list(provider.stream(model="chatgpt-4o", messages=[]))
+    assert captured["json"]["stream"] is True
+    assert captured["json"]["store"] is False
+    assert captured["headers"]["OAI-Product-Sku"] == "codex"
+    assert captured["headers"]["ChatGPT-Account-Id"] == "acct-123"
+
+
+def test_provider_dynamic_account_id_and_malformed_success_are_safe():
+    account = ["old-account"]
+    errors = []
+    provider = CodexProvider(
+        token_resolver=lambda: "token",
+        transport="subscription",
+        subscription_endpoint="https://subscription.example.test/backend-api/codex/responses",
+        account_id_resolver=lambda: account[0],
+        on_transport_error=errors.append,
+    )
+    response = httpx.Response(200, text="not-json")
+    with patch("coworker.providers.codex_provider.httpx.post", return_value=response) as request:
+        with pytest.raises(CodexUpstreamError, match="invalid JSON"):
+            provider.complete(model="chatgpt-4o", messages=[])
+        assert request.call_args.kwargs["headers"]["ChatGPT-Account-Id"] == "old-account"
+    assert errors == ["upstream"]
+
+    account[0] = "new-account"
+    response = httpx.Response(200, json={"id": "r", "status": "completed", "output": []})
+    with patch("coworker.providers.codex_provider.httpx.post", return_value=response) as request:
+        provider.complete(model="chatgpt-4o", messages=[])
+    assert request.call_args.kwargs["headers"]["ChatGPT-Account-Id"] == "new-account"
+
+
+def test_provider_redacts_oauth_callback_query_values(caplog):
+    provider = CodexProvider(token_resolver=lambda: "token")
+    response = httpx.Response(
+        500,
+        text="callback=http://127.0.0.1/codex/callback?code=secret-code&state=secret-state",
+    )
+    with caplog.at_level(logging.DEBUG, logger="coworker.codex_provider"):
+        with patch("coworker.providers.codex_provider.httpx.post", return_value=response):
+            with pytest.raises(CodexUpstreamError):
+                provider.complete(model="chatgpt-4o", messages=[])
+    assert "secret-code" not in caplog.text
+    assert "secret-state" not in caplog.text
+
+
+def test_subscription_default_construction_is_local_only():
+    provider = CodexProvider(
+        token_resolver=lambda: "token-never-used",
+        transport="subscription",
+    )
+    assert provider._subscription_endpoint.startswith("https://chatgpt.com/")
+
+
+@pytest.mark.parametrize(
+    ("code", "category"),
+    [
+        ("invalid_token", "invalid_token"),
+        ("entitlement", "entitlement"),
+        ("quota", "quota"),
+        ("unsupported_feature", "unsupported_feature"),
+    ],
+)
+def test_stream_event_errors_are_safe_categories(code, category):
+    secret = "upstream-token-secret"
+    with pytest.raises(CodexUpstreamError) as raised:
+        list(_parse_stream(iter([_sse_line({"type": "error", "code": code, "message": secret})])))
+    assert raised.value.category == category
+    assert secret not in str(raised.value)
 
 
 def test_logout_delete_failure_fails_closed(reset_refresh_states, tmp_path):
@@ -131,9 +484,16 @@ def test_failed_logout_releases_inflight_waiters(reset_refresh_states, tmp_path)
         waiter.start()
 
         with patch.object(secrets, "delete", side_effect=OSError("delete failed")):
-            result = logout(secrets)
+            logout_result = []
+            logout_thread = threading.Thread(target=lambda: logout_result.append(logout(secrets)))
+            logout_thread.start()
+            time.sleep(0.1)
+            assert logout_thread.is_alive()
+            release_http.set()
+            logout_thread.join(timeout=10)
+            assert not logout_thread.is_alive()
+            result = logout_result[0]
         assert result["ok"] is False
-        release_http.set()
 
         leader.join(timeout=5)
         waiter.join(timeout=5)
@@ -146,6 +506,45 @@ def test_failed_logout_releases_inflight_waiters(reset_refresh_states, tmp_path)
         assert state.refreshing is False
         assert state.result is None
         assert state.invalidated is True
+
+
+def test_logout_waits_for_refresh_and_deletes_profile(reset_refresh_states, tmp_path):
+    secrets = SecretStore(tmp_path / "secrets.json")
+    _expire_token(secrets)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _post(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=10)
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "access_token": "rotated-after-logout",
+            "refresh_token": "rotated-refresh",
+            "expires_in": 3600,
+        }
+        return response
+
+    with patch("coworker.providers.codex_auth.httpx.post", side_effect=_post):
+        refresh_result = []
+        refresh_thread = threading.Thread(target=lambda: refresh_result.append(access_token(secrets)))
+        refresh_thread.start()
+        assert started.wait(timeout=5)
+
+        logout_result = []
+        logout_thread = threading.Thread(target=lambda: logout_result.append(logout(secrets)))
+        logout_thread.start()
+        time.sleep(0.1)
+        assert logout_thread.is_alive()
+        release.set()
+        refresh_thread.join(timeout=10)
+        logout_thread.join(timeout=10)
+
+    assert not refresh_thread.is_alive()
+    assert not logout_thread.is_alive()
+    assert logout_result == [{"ok": True, "signed_in": False}]
+    assert refresh_result == [None]
+    assert secrets.get("provider:openai-codex") is None
 
 
 def test_clear_token_put_failure_fails_closed(reset_refresh_states, tmp_path):
@@ -1374,13 +1773,25 @@ def test_clear_token_during_inflight(reset_refresh_states):
         t1.start()
         assert first_http_started.wait(timeout=5), "first HTTP did not start"
 
-        # Clear token while refresh is in flight (advances generation)
-        clear_token(secrets)
+        # Clear token while refresh is in flight.  It must wait for the refresh
+        # transaction rather than fail merely because that transaction owns the
+        # store lock.
+        clear_result = []
+        clear_thread = threading.Thread(
+            target=lambda: clear_result.append(clear_token(secrets))
+        )
+        clear_thread.start()
+        time.sleep(0.1)
+        assert clear_thread.is_alive()
 
-        # Release first HTTP call — its result should be discarded
+        # Release first HTTP call — its result should be discarded, then clear
+        # commits the invalidation.
         first_http_continue.set()
         t1.join(timeout=5)
+        clear_thread.join(timeout=5)
         assert not t1.is_alive()
+        assert not clear_thread.is_alive()
+        assert clear_result == [None]
 
         assert len(http_calls) == 1
         assert first_result[0] is None, "discarded generation should return None"
@@ -1621,8 +2032,8 @@ def test_parse_function_call():
 def test_parse_incomplete():
     data = _make_response([], status="incomplete")
     data["incomplete_details"] = {"reason": "max_output_tokens"}
-    turn = _parse_response(data)
-    assert turn.finish_reason == "max_output_tokens"
+    with pytest.raises(CodexUpstreamError, match="incomplete"):
+        _parse_response(data)
 
 
 def test_parse_reasoning():
@@ -1956,6 +2367,36 @@ def test_provider_401_raises():
             provider.complete(model="chatgpt-4o", messages=[])
 
 
+def test_provider_non_stream_error_notifies_only_safe_category():
+    categories = []
+    provider = CodexProvider(
+        token_resolver=lambda: _FAKE_TOKEN,
+        on_transport_error=categories.append,
+    )
+    secret_body = {"error": "quota exceeded; Bearer upstream-secret"}
+    with patch("coworker.providers.codex_provider.httpx.post", _mock_post(429, secret_body)):
+        with pytest.raises(CodexUpstreamError) as raised:
+            provider.complete(model="chatgpt-4o", messages=[])
+    assert categories == ["quota"]
+    assert "upstream-secret" not in str(raised.value)
+    assert "Bearer" not in str(raised.value)
+
+
+def test_provider_semantic_incomplete_notifies_category():
+    categories = []
+    provider = CodexProvider(
+        token_resolver=lambda: _FAKE_TOKEN,
+        on_transport_error=categories.append,
+    )
+    with patch(
+        "coworker.providers.codex_provider.httpx.post",
+        _mock_post(200, {"status": "incomplete", "incomplete_details": {"reason": "secret"}}),
+    ):
+        with pytest.raises(CodexUpstreamError):
+            provider.complete(model="chatgpt-4o", messages=[])
+    assert categories == ["incomplete"]
+
+
 def test_provider_token_resolver_none():
     provider = CodexProvider(token_resolver=lambda: None)
     with pytest.raises(RuntimeError, match="sign in"):
@@ -2045,6 +2486,33 @@ def test_provider_stream_text():
     text = "".join(c.text_delta for c in chunks if c.text_delta)
     assert text == "Hello"
     assert any(c.turn is not None for c in chunks)
+
+
+def test_provider_stream_http_error_notifies_redacted_category():
+    categories = []
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        class _ResponseContext:
+            def __enter__(self):
+                return httpx.Response(403, content=b'{"error":"invalid token Bearer stream-secret"}')
+            def __exit__(self, *args):
+                pass
+        def stream(self, *args, **kwargs):
+            return self._ResponseContext()
+
+    provider = CodexProvider(
+        token_resolver=lambda: _FAKE_TOKEN,
+        on_transport_error=categories.append,
+    )
+    with patch("coworker.providers.codex_provider.httpx.Client", return_value=_FakeClient()):
+        with pytest.raises(CodexUpstreamError) as raised:
+            list(provider.stream(model="chatgpt-4o", messages=[]))
+    assert categories == ["invalid_token"]
+    assert "stream-secret" not in str(raised.value)
 
 
 def test_provider_stream_cancellation_closes_http_context():

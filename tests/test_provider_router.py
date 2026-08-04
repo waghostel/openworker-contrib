@@ -3,7 +3,11 @@ strip + caching, Ollama capabilities, and manager get/set_provider. SDK-free."""
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
 
 from coworker.providers import (
     AssistantTurn,
@@ -16,6 +20,8 @@ from coworker.providers import (
 )
 from coworker.providers.registry import _normalize_ollama_url, build_provider_client
 from coworker.providers.openai_provider import _salvage_tool_calls_from_text
+from coworker.providers.codex_auth import status as codex_status
+from coworker.secrets import SecretStore
 
 
 # -- base_url passthrough -------------------------------------------------------
@@ -139,6 +145,44 @@ def test_router_caches_and_invalidates(monkeypatch):
     third = router._client_for("ollama:c")
     assert third is not first  # rebuilt after invalidation
     assert len(state["created"]) == 2
+
+
+def test_codex_registry_router_profile_callbacks_and_account_switch(tmp_path):
+    secrets = SecretStore(tmp_path / "secrets.json")
+    secrets.put(
+        "provider:openai-codex",
+        {
+            "transport": "subscription",
+            "subscription_endpoint": "https://subscription.example.test/backend-api/codex/responses",
+            "access_token": "token",
+            "expires": time.time() + 3600,
+            "credential_revision": 4,
+            "credential_identity": "identity-4",
+            "account_id": "account-old",
+        },
+    )
+    router = ProviderRouter(secrets=secrets)
+    response = httpx.Response(200, json={"id": "r", "status": "completed", "output": []})
+
+    with patch("coworker.providers.codex_provider.httpx.post", return_value=response) as request:
+        router.complete(model="openai-codex:chatgpt-4o", messages=[])
+        first = request.call_args.kwargs["headers"]
+        assert first["ChatGPT-Account-Id"] == "account-old"
+
+    ready = codex_status(secrets)
+    assert ready["model_ready"] is True
+    assert ready["verified_model"] == "chatgpt-4o"
+
+    profile = secrets.get("provider:openai-codex") or {}
+    profile["account_id"] = "account-new"
+    secrets.put("provider:openai-codex", profile)
+    with patch("coworker.providers.codex_provider.httpx.post", return_value=response) as request:
+        router.complete(model="openai-codex:chatgpt-4o", messages=[])
+        assert request.call_args.kwargs["headers"]["ChatGPT-Account-Id"] == "account-new"
+
+    cached = router._client_for("openai-codex:chatgpt-4o")
+    router.invalidate("openai-codex")
+    assert router._client_for("openai-codex:chatgpt-4o") is not cached
 
 
 def test_router_bare_only_strips_known_provider():

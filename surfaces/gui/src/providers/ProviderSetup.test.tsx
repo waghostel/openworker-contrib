@@ -1,9 +1,25 @@
 // Auth-method segmented choice + show_when field visibility (Bedrock's "Connect with"):
 // only the selected method's fields render, and clicking a segment switches them.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { ProviderForm, type ProviderSetupState } from "./ProviderSetup";
+import { cleanup, fireEvent, render, renderHook, screen, waitFor, act } from "@testing-library/react";
+import { ProviderCards, ProviderForm, pollCodexLogin, useProviderSetup, type ProviderSetupState } from "./ProviderSetup";
 import type { ProviderInfo } from "../api";
+
+const apiMocks = vi.hoisted(() => ({
+  codexLogin: vi.fn(),
+  codexManualCallback: vi.fn(),
+  codexLogout: vi.fn(),
+  getCodexStatus: vi.fn(),
+  getSettings: vi.fn(),
+  getProviders: vi.fn(),
+  removeProvider: vi.fn(),
+  setProvider: vi.fn(),
+  verifyProvider: vi.fn(),
+}));
+
+vi.mock("../api", () => ({
+  ...apiMocks,
+}));
 
 vi.mock("../tauri", () => ({ openExternal: vi.fn() }));
 
@@ -91,7 +107,10 @@ function makePs(
     fieldSaved: null,
     codexStatus: null,
     checkingCodexStatus: false,
+    codexCallbackUrl: "",
+    setCodexCallbackUrl: () => {},
     handleCodexLogin: async () => {},
+    handleCodexManualCallback: async () => {},
     handleCodexLogout: async () => {},
     ...overrides,
   };
@@ -146,6 +165,23 @@ describe("ProviderForm Codex OAuth contract", () => {
     expect(login).toHaveBeenCalledOnce();
   });
 
+  it("supports completing a remote-browser callback without token input", () => {
+    const complete = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ProviderForm
+        ps={codexPs({
+          handleCodexManualCallback: complete,
+          codexCallbackUrl: "http://127.0.0.1:8765/codex/callback?code=redacted&state=redacted",
+        })}
+        tp="codex"
+      />,
+    );
+    expect(screen.getByPlaceholderText("Paste loopback callback URL")).toBeTruthy();
+    expect(screen.queryByPlaceholderText(/access token/i)).toBeNull();
+    fireEvent.click(screen.getByTestId("codex-codex-callback-submit"));
+    expect(complete).toHaveBeenCalledWith("http://127.0.0.1:8765/codex/callback?code=redacted&state=redacted");
+  });
+
   it("renders the signed-in account and signs out", () => {
     const logout = vi.fn().mockResolvedValue(undefined);
     render(
@@ -180,5 +216,98 @@ describe("ProviderForm Codex OAuth contract", () => {
   it("keeps the sign-in action disabled while login is pending", () => {
     render(<ProviderForm ps={codexPs({ verify: { state: "testing" } })} tp="codex" />);
     expect(screen.getByTestId("codex-codex-signin")).toHaveProperty("disabled", true);
+  });
+});
+
+describe("Codex OAuth login lifecycle", () => {
+  afterEach(() => vi.clearAllMocks());
+
+  it("polls until callback status is signed in", async () => {
+    const statuses = [
+      { signed_in: false, status: "signed_out" as const },
+      { signed_in: true, status: "signed_in" as const, account: "tester@example.invalid" },
+    ];
+    apiMocks.getCodexStatus.mockImplementation(async () => statuses.shift() || statuses[0]);
+    const result = await pollCodexLogin(
+      apiMocks.getCodexStatus,
+      () => true,
+      { maxPolls: 2, sleep: async () => {} },
+    );
+    expect(result?.status).toBe("signed_in");
+  });
+
+  it("runs the real hook login path and refreshes providers after callback", async () => {
+    apiMocks.getProviders.mockResolvedValue([]);
+    apiMocks.getCodexStatus.mockResolvedValue({ signed_in: false, status: "signed_out" });
+    apiMocks.codexLogin.mockResolvedValue({ ok: true });
+    const onSaved = vi.fn();
+    const { result } = renderHook(() => useProviderSetup({ onSaved }));
+
+    await waitFor(() => expect(apiMocks.getProviders).toHaveBeenCalled());
+    act(() => result.current.openProvider("openai-codex"));
+    apiMocks.getCodexStatus.mockResolvedValue({
+      signed_in: true,
+      status: "signed_in",
+      account: "tester@example.invalid",
+    });
+    apiMocks.getSettings.mockResolvedValue({ model: "openai-codex:chatgpt-4o", model_ready: false });
+
+    await act(async () => {
+      await result.current.handleCodexLogin();
+    });
+
+    expect(apiMocks.codexLogin).toHaveBeenCalledOnce();
+    expect(result.current.codexStatus?.signed_in).toBe(true);
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(apiMocks.getProviders.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("only saves after settings confirms the current model is ready", async () => {
+    apiMocks.getProviders.mockResolvedValue([]);
+    apiMocks.getCodexStatus.mockResolvedValue({ signed_in: false, status: "signed_out" });
+    apiMocks.codexLogin.mockResolvedValue({ ok: true });
+    apiMocks.getSettings.mockResolvedValue({ model: "openai-codex:chatgpt-4o", model_ready: true });
+    const onSaved = vi.fn();
+    const { result } = renderHook(() => useProviderSetup({ onSaved }));
+    await waitFor(() => expect(apiMocks.getProviders).toHaveBeenCalled());
+    act(() => result.current.openProvider("openai-codex"));
+    apiMocks.getCodexStatus.mockResolvedValue({ signed_in: true, status: "signed_in", model_ready: false });
+    await act(async () => { await result.current.handleCodexLogin(); });
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it("refreshes readiness and saves after a manual callback", async () => {
+    apiMocks.getProviders.mockResolvedValue([CODEX]);
+    apiMocks.getCodexStatus.mockResolvedValue({ signed_in: true, status: "signed_in" });
+    apiMocks.codexManualCallback.mockResolvedValue({ ok: true });
+    apiMocks.getSettings.mockResolvedValue({ model: "openai-codex:chatgpt-4o", model_ready: true });
+    const onSaved = vi.fn();
+    const { result } = renderHook(() => useProviderSetup({ onSaved }));
+    await waitFor(() => expect(apiMocks.getProviders).toHaveBeenCalled());
+    act(() => result.current.openProvider("openai-codex"));
+    await act(async () => {
+      await result.current.handleCodexManualCallback("http://127.0.0.1:8765/codex/callback?code=c&state=s");
+    });
+    expect(apiMocks.codexManualCallback).toHaveBeenCalledOnce();
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it("does not display a verified model when the selected model differs", async () => {
+    apiMocks.getProviders.mockResolvedValue([CODEX]);
+    apiMocks.getCodexStatus.mockResolvedValue({
+      signed_in: true,
+      status: "signed_in",
+      model_ready: true,
+      verified_model: "chatgpt-4o",
+      verified_models: ["chatgpt-4o"],
+    });
+    apiMocks.getSettings.mockResolvedValue({ model: "openai-codex:o3", model_ready: false });
+    function Harness() {
+      const ps = useProviderSetup();
+      return <ProviderCards ps={ps} tp="model-switch" />;
+    }
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText(/model not verified/)).toBeTruthy());
+    expect(screen.queryByText(/model transport verified/)).toBeNull();
   });
 });

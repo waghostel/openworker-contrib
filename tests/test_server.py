@@ -17,6 +17,7 @@ from coworker.providers import (
 )
 from coworker.server import SessionManager, create_app
 from coworker.sessions import SessionRecord
+from coworker.providers.codex_auth import _store_tokens, mark_transport_verified
 
 
 class ScriptedProvider(ProviderClient):
@@ -1883,6 +1884,90 @@ def test_codex_callback_exchanges_code_and_consumes_state(tmp_path):
         _pending_logins.clear()
 
 
+def test_codex_manual_callback_accepts_loopback_url_without_exposing_tokens(tmp_path):
+    from coworker.providers.codex_auth import _pending_logins
+
+    client = _client(tmp_path, [])
+    _pending_logins["manual-state"] = {
+        "verifier": "verifier",
+        "created": time.time(),
+        "redirect_uri": "http://127.0.0.1:8765/codex/callback",
+    }
+    try:
+        with patch(
+            "coworker.providers.codex_auth.complete_login",
+            return_value={"ok": True},
+        ) as complete:
+            response = client.post(
+                "/v1/providers/openai-codex/callback",
+                json={
+                    "callback_url": "http://127.0.0.1:8765/codex/callback?code=auth-code&state=manual-state",
+                    "access_token": "must-not-be-accepted",
+                },
+                headers={"Origin": "http://localhost:5173"},
+            )
+        assert response.status_code == 400
+        complete.assert_not_called()
+        assert "must-not-be-accepted" not in response.text
+    finally:
+        _pending_logins.clear()
+
+
+def test_codex_manual_callback_accepts_code_and_state_only(tmp_path):
+    from coworker.providers.codex_auth import _pending_logins
+
+    client = _client(tmp_path, [])
+    _pending_logins["manual-fields"] = {
+        "verifier": "verifier",
+        "created": time.time(),
+        "redirect_uri": "http://127.0.0.1:8765/codex/callback",
+    }
+    try:
+        with patch(
+            "coworker.providers.codex_auth.complete_login",
+            return_value={"ok": True},
+        ) as complete:
+            response = client.post(
+                "/v1/providers/openai-codex/callback",
+                json={"code": "auth-code", "state": "manual-fields"},
+                headers={"Origin": "http://localhost:5173"},
+            )
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
+        assert complete.call_args.args[1:3] == ("auth-code", "manual-fields")
+    finally:
+        _pending_logins.clear()
+
+
+@pytest.mark.parametrize("field", ["id_token", "accessToken", "authorization"])
+def test_codex_manual_callback_rejects_token_shaped_fields(tmp_path, field):
+    client = _client(tmp_path, [])
+    with patch("coworker.providers.codex_auth.complete_login") as complete:
+        response = client.post(
+            "/v1/providers/openai-codex/callback",
+            json={"code": "code", "state": "state", field: "secret"},
+            headers={"Origin": "http://localhost:5173"},
+        )
+    assert response.status_code == 400
+    complete.assert_not_called()
+    assert "secret" not in response.text
+
+
+def test_codex_manual_callback_rejects_token_in_callback_query(tmp_path):
+    client = _client(tmp_path, [])
+    with patch("coworker.providers.codex_auth.complete_login") as complete:
+        response = client.post(
+            "/v1/providers/openai-codex/callback",
+            json={
+                "callback_url": "http://127.0.0.1:8765/codex/callback?code=code&state=state&access_token=secret",
+            },
+            headers={"Origin": "http://localhost:5173"},
+        )
+    assert response.status_code == 400
+    complete.assert_not_called()
+    assert "secret" not in response.text
+
+
 def test_codex_status_redacts_profile_secrets_and_logout_isolated(tmp_path):
     from coworker.providers.codex_auth import CODEX_PROFILE, status
 
@@ -1911,6 +1996,9 @@ def test_codex_status_redacts_profile_secrets_and_logout_isolated(tmp_path):
         "account": "tester@example.invalid",
         "expired": False,
         "expires_at": status_body["expires_at"],
+        "model_ready": False,
+        "transport_status": "unverified",
+        "verified_models": [],
     }
     assert "access_token" not in status_response.text
     assert "refresh_token" not in status_response.text
@@ -1925,3 +2013,62 @@ def test_codex_status_redacts_profile_secrets_and_logout_isolated(tmp_path):
     assert manager.secrets.get(CODEX_PROFILE) is None
     assert manager.secrets.get("provider:openai")["api_key"] == "ordinary-openai-secret"
     assert status(manager.secrets)["status"] == "signed_out"
+
+
+def test_codex_status_exposes_last_safe_error_category(tmp_path):
+    from coworker.providers.codex_auth import CODEX_PROFILE, mark_transport_error
+
+    manager = SessionManager(workspace=tmp_path, provider=ScriptedProvider([]))
+    manager.secrets.put(
+        CODEX_PROFILE,
+        {
+            "access_token": "access-secret",
+            "refresh_token": "refresh-secret",
+            "expires": time.time() + 3600,
+        },
+    )
+    mark_transport_error(manager.secrets, "upstream")
+    body = TestClient(create_app(manager)).get(
+        "/v1/providers/openai-codex/status",
+        headers={"Origin": "http://localhost:5173"},
+    ).json()
+    assert body["last_error_category"] == "upstream"
+    assert isinstance(body["last_error_at"], str)
+    assert "access-secret" not in str(body)
+    assert "refresh-secret" not in str(body)
+
+
+def test_codex_settings_provider_and_readiness_lifecycle(tmp_path):
+    manager = SessionManager(workspace=tmp_path, provider=ScriptedProvider([]))
+    manager.model = "openai-codex:chatgpt-4o"
+    _store_tokens(manager.secrets, {"access_token": "settings-token", "expires_in": 3600})
+
+    unverified = manager.get_settings()
+    assert unverified["provider"] == "openai-codex"
+    assert unverified["signed_in"] is True
+    assert unverified["model_ready"] is False
+    assert "openai-codex:chatgpt-4o" not in unverified["models"]
+
+    mark_transport_verified(manager.secrets, "chatgpt-4o")
+    verified = manager.get_settings()
+    assert verified["provider"] == "openai-codex"
+    assert verified["signed_in"] is True
+    assert verified["model_ready"] is True
+    assert "openai-codex:chatgpt-4o" in verified["models"]
+
+    profile = manager.secrets.get("provider:openai-codex")
+    profile["expires"] = time.time() - 1
+    manager.secrets.put("provider:openai-codex", profile)
+    expired = manager.get_settings()
+    assert expired["provider"] == "openai-codex"
+    assert expired["signed_in"] is True
+    assert expired["model_ready"] is False
+
+
+def test_codex_provider_status_readiness_tracks_selected_model(tmp_path):
+    manager = SessionManager(workspace=tmp_path, provider=ScriptedProvider([]))
+    manager.model = "openai-codex:o3"
+    _store_tokens(manager.secrets, {"access_token": "settings-token", "expires_in": 3600})
+    mark_transport_verified(manager.secrets, "chatgpt-4o")
+    codex = next(item for item in manager.get_providers() if item["name"] == "openai-codex")
+    assert codex["codex_status"] == "signed_in"
