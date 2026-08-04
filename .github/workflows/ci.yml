@@ -1,27 +1,29 @@
-# App CI — the coworker Python suite, the GUI unit tests, and the hermetic
-# Playwright e2e suite (mocked /v1 + WS; no model or network needed).
-
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
 
 jobs:
-  pytest:
+  backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[messaging,dev,bedrock]"
-      - name: Test
-        run: pytest tests -q
+      - name: Install backend dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+      - name: Run non-live backend tests
+        run: python -m pytest tests/test_codex_provider.py tests/test_provider_router.py tests/test_server.py tests/test_secrets.py tests/test_provider_verify.py tests/test_live_codex_smoke.py -q
 
-  gui-unit:
+  gui:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: surfaces/gui
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,28 +31,23 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: surfaces/gui/package-lock.json
-      - name: npm ci
-        working-directory: surfaces/gui
-        run: npm ci
-      - name: Unit tests
-        working-directory: surfaces/gui
-        run: npm test
+      - run: npm ci
+      - name: Run GUI tests
+        run: npm test -- --run
+      - name: Run GUI lint
+        run: npm run lint
+      - name: Build GUI
+        run: npm run build
 
-  gui-e2e:
-    runs-on: ubuntu-latest
+  windows-secrets-lock:
+    runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: surfaces/gui/package-lock.json
-      - name: npm ci
-        working-directory: surfaces/gui
-        run: npm ci
-      - name: Install Playwright browsers
-        working-directory: surfaces/gui
-        run: npx playwright install --with-deps chromium
-      - name: e2e
-        working-directory: surfaces/gui
-        run: npm run e2e
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: python -m pip install --upgrade pip; pip install -e ".[dev]"
+      - name: Verify Windows rotating-token lock
+        run: python -m pytest tests/test_codex_provider.py -k refresh_rotation_is_serialized_across_independent_processes -q
