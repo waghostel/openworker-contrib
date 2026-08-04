@@ -18,7 +18,11 @@ Usage:
     Optional extras:
       CODEX_REFRESH_TOKEN=...  # also exercise the REAL refresh path (see Step 4)
       CODEX_SMOKE_MODEL=...    # override the model (default chatgpt-4o)
-      CODEX_API_BASE=...       # override the Responses API base URL (HTTPS only)
+       CODEX_TRANSPORT=subscription  # explicit opt-in ChatGPT subscription transport
+       CODEX_SUBSCRIPTION_ENDPOINT=...  # optional private backend URL override
+       CODEX_SUBSCRIPTION_ORIGINATOR=... # optional Originator override
+       CODEX_ACCOUNT_ID=...       # optional explicit account header value
+       CODEX_API_BASE=...         # override the public Responses API base URL (HTTPS only)
 
 What it covers (all through the REAL production harness — TurnEngine +
 CodexProvider + codex_auth — no raw hand-rolled API calls):
@@ -70,6 +74,7 @@ from pathlib import Path
 # Make the repo's `coworker` package importable when run as
 # `python scripts/live_codex_smoke.py` from anywhere.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from scripts.live_codex_safety import redact
 
 # ── Guard 1: never in CI ────────────────────────────────────────────────────
 # Refuse to run when any CI environment is detected: a live smoke must never
@@ -114,15 +119,18 @@ if not DRY_RUN and os.environ.get("COWORKER_LIVE_SMOKE") != "1":
     )
     sys.exit(1)
 
-# ── Token — env only, never printed ──────────────────────────────────────────
-# Dry-run never needs a token (the scripted provider does no HTTP).
+# ── Credential source — explicit only, never printed ─────────────────────────
+# Dry-run never needs a token. Live mode accepts either an explicitly supplied token
+# or an explicitly supplied SecretStore state directory; it never reads the default
+# developer state implicitly.
+SOURCE_STATE_DIR = os.environ.get("CODEX_LIVE_SOURCE_STATE_DIR", "").strip()
 if not DRY_RUN:
     token = os.environ.get("CODEX_ACCESS_TOKEN")
-    if not token:
+    if not token and not SOURCE_STATE_DIR:
         print(
-            "ERROR: Set CODEX_ACCESS_TOKEN=<your-oauth-token> in the environment. "
-            "Obtain one via PKCE login or from an authenticated session (see "
-            "docs/codex-oauth-contract.md).",
+            "ERROR: Set CODEX_ACCESS_TOKEN or CODEX_LIVE_SOURCE_STATE_DIR explicitly. "
+            "The latter copies the Codex profile from an authorized state directory "
+            "into a temporary smoke sandbox.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -155,19 +163,6 @@ def check(condition: bool, msg: str) -> None:
     else:
         print(f"  ✗ {msg}", file=sys.stderr)
         fail += 1
-
-
-def redact(data) -> object:
-    """Return a copy with sensitive fields masked for safe printing."""
-    sensitive_keys = {"authorization", "access_token", "refresh_token", "id_token"}
-    if isinstance(data, dict):
-        return {
-            k: "<REDACTED>" if k.lower() in sensitive_keys else redact(v)
-            for k, v in data.items()
-        }
-    if isinstance(data, list):
-        return [redact(item) for item in data]
-    return data
 
 
 def _cleanup() -> None:
@@ -349,18 +344,28 @@ async def _run_turn(engine, prompt: str) -> list:
 
 
 def main() -> None:
-    # Seed the profile with the env token (a valid session; a refresh token is only
-    # added when the operator supplied one for the Step-4 refresh exercise). In
-    # dry-run a FAKE token is seeded instead, purely so the cleanup path is proven
-    # against a token-bearing state dir — never a real credential.
-    profile = {
-        "type": "oauth",
-        "enabled": True,
-        "access_token": token,
-        "expires": time.time() + 3600,
-    }
-    if refresh_token:
-        profile["refresh_token"] = refresh_token
+    global token, refresh_token
+    # Copy only the Codex profile into the temporary store. The source path is
+    # explicit, never modified, and is discarded from the smoke process afterward.
+    if SOURCE_STATE_DIR and not DRY_RUN:
+        source = SecretStore(Path(SOURCE_STATE_DIR) / "secrets.json")
+        source_profile = source.get(CODEX_PROFILE)
+        if not isinstance(source_profile, dict) or not source_profile.get("access_token"):
+            print("ERROR: no usable Codex OAuth profile found in CODEX_LIVE_SOURCE_STATE_DIR.", file=sys.stderr)
+            return
+        allowed = {"type", "enabled", "access_token", "refresh_token", "expires", "account_id", "credential_revision"}
+        profile = {key: value for key, value in source_profile.items() if key in allowed}
+        token = profile["access_token"]
+        refresh_token = profile.get("refresh_token")
+    else:
+        profile = {
+            "type": "oauth",
+            "enabled": True,
+            "access_token": token,
+            "expires": time.time() + 3600,
+        }
+        if refresh_token:
+            profile["refresh_token"] = refresh_token
     secrets.put(CODEX_PROFILE, profile)
 
     if DRY_RUN:
@@ -371,9 +376,20 @@ def main() -> None:
         )
     else:
         base_url = os.environ.get("CODEX_API_BASE", "").strip() or None
+        transport = os.environ.get("CODEX_TRANSPORT", "responses").strip().lower()
         provider_kwargs: dict = {}
         if base_url:
             provider_kwargs["base_url"] = base_url
+        provider_kwargs["transport"] = transport
+        subscription_endpoint = os.environ.get("CODEX_SUBSCRIPTION_ENDPOINT", "").strip()
+        if subscription_endpoint:
+            provider_kwargs["subscription_endpoint"] = subscription_endpoint
+        originator = os.environ.get("CODEX_SUBSCRIPTION_ORIGINATOR", "").strip()
+        if originator:
+            provider_kwargs["subscription_originator"] = originator
+        account_id = os.environ.get("CODEX_ACCOUNT_ID", "").strip()
+        if account_id:
+            provider_kwargs["account_id"] = account_id
         provider = CodexProvider(
             token_resolver=lambda: access_token(secrets),
             default_model=MODEL,
