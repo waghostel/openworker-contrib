@@ -3,6 +3,9 @@
 This runbook verifies the real ChatGPT/Codex OAuth flow without placing real
 credentials in CI, fixtures, logs, or pull requests.
 
+For a first-time operator walkthrough with expected results and PowerShell
+cleanup commands, see `docs/codex-oauth-manual-test-step-by-step.md`.
+
 ## Preconditions
 
 - Use a dedicated test account with the required ChatGPT/Codex entitlement.
@@ -12,6 +15,34 @@ credentials in CI, fixtures, logs, or pull requests.
   endpoints, and model IDs may change without notice.
 - Do not paste authorization URLs, access tokens, refresh tokens, or bearer
   headers into tickets, chat, CI artifacts, or screenshots.
+
+For subscription validation, set the transport explicitly and supply the
+operator-approved private contract values. Do not infer these values from the
+public Responses endpoint:
+
+```powershell
+$env:COWORKER_LIVE_SMOKE = "1"
+$env:CODEX_TRANSPORT = "subscription"
+$env:CODEX_SUBSCRIPTION_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
+$env:CODEX_SUBSCRIPTION_ORIGINATOR = "openworker"
+$env:CODEX_ACCOUNT_ID = "<explicit-account-id-if-required>"
+$env:CODEX_SMOKE_MODEL = "<entitled-subscription-model>"
+# Alternative to CODEX_ACCESS_TOKEN: copy the already-authorized Codex profile
+# from this explicitly selected state directory into the temporary smoke store.
+$env:CODEX_LIVE_SOURCE_STATE_DIR = "<explicit-state-directory>"
+.\.venv\Scripts\python scripts\live_codex_smoke.py
+```
+
+`CODEX_LIVE_SOURCE_STATE_DIR` is opt-in and must point to the state directory used
+by the completed OAuth login. The smoke copies only the Codex profile, never writes
+to the source directory, and deletes its temporary credential store on exit. Do not
+set both this variable and `CODEX_ACCESS_TOKEN` unless intentionally testing the
+explicit environment-token path.
+
+The private endpoint and request fields remain provisional and are not validated
+by dry-run or fixture tests. Use only an authorized disposable test account.
+Record redacted results using `docs/codex-oauth-live-evidence-template.md`; do
+not attach raw terminal output or the temporary credential state directory.
 
 ## Start The Server
 
@@ -50,6 +81,21 @@ Invoke-RestMethod `
   -Uri "http://127.0.0.1:8765/v1/providers/openai-codex/login" `
   -Headers @{ Origin = "http://localhost:5173" }
 ```
+
+For headless or remote-browser workflows, paste only the final loopback callback URL
+into the local callback endpoint after the browser redirects. This endpoint accepts
+an OAuth authorization code and state, never an access token or refresh token:
+
+```powershell
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8765/v1/providers/openai-codex/callback" `
+  -Headers @{ Origin = "http://localhost:5173"; "Content-Type" = "application/json" } `
+  -Body '{"callback_url":"http://127.0.0.1:8765/codex/callback?code=REDACTED&state=REDACTED"}'
+```
+
+Do not paste, log, or record any URL containing tokens. The callback endpoint accepts
+only the configured loopback host/path and rejects token-shaped fields.
 
 Verify status through the GUI or the status endpoint. It must report only
 non-secret state such as `signed_in`, `account`, and `expires_at`:

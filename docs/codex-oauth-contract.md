@@ -10,6 +10,29 @@ replaced for custom endpoints or updated if the upstream contract changes.
 > observations. They may change without notice. No OpenAI representative has confirmed or
 > documented this as a stable contract.
 
+## Upstream Verification State (2026-08-04)
+
+This repository does not contain an authoritative OpenAB source checkout or a
+versioned upstream contract reference for the private ChatGPT subscription
+transport. The public OpenAI Codex repository does provide partial evidence:
+`codex-rs/chatgpt/src/chatgpt_client.rs` requires Codex backend auth and an
+account ID and sends `OAI-Product-Sku: codex` plus JSON content type. It does
+not publish the exact inference POST path/body or entitlement catalog needed
+by this adapter. Public repository search did not identify a source that can
+be authoritative for those remaining details.
+
+References:
+
+- https://github.com/openai/codex/blob/main/codex-rs/chatgpt/src/chatgpt_client.rs
+- https://github.com/openai/codex/blob/main/codex-rs/login/src/token_data.rs
+
+Accordingly, the subscription endpoint, `Originator` value, account header,
+model IDs, and request fields remain explicit opt-in configuration. Local
+fixtures validate only the adapter's isolation and mapping behavior; they do
+not validate the private service contract. Do not promote these values to
+unconditional defaults without an authorized live request and a dated,
+redacted evidence record.
+
 ---
 
 ## OAuth Endpoints
@@ -21,6 +44,14 @@ replaced for custom endpoints or updated if the upstream contract changes.
 | Audience         | `https://api.openai.com/v1`                      | Sent ONLY as the `audience` query param of the PKCE authorize URL (`begin_login`). The token exchange (`complete_login`) and token refresh (`_refresh`) POST **no** `audience` field — they send `grant_type`, `client_id`, `code`/`code_verifier`/`redirect_uri` or `refresh_token` respectively. |
 | Authorize URL    | `https://auth.openai.com/authorize`              | PKCE login redirect.                          |
 | Token URL        | `https://auth.openai.com/oauth/token`            | Code exchange + refresh.                      |
+
+## Local Callback API
+
+`POST /v1/providers/openai-codex/callback` supports a browser running outside the
+desktop webview. The body may contain `callback_url`, or the non-secret OAuth
+parameters `code` and `state`. A callback URL must use the configured loopback host
+and `/codex/callback` path. Access tokens, refresh tokens, and arbitrary token fields
+are rejected; this endpoint never returns credential material.
 
 ## Responses API
 
@@ -152,6 +183,22 @@ once when `codex_config.py` is imported.
 | `CODEX_SCOPES`       | OAuth scopes requested during PKCE login                                 | `openid profile email offline_access model.request` |
 | `CODEX_CLIENT_ID`    | OAuth client ID                                                          | `coderd`                                     |
 | `CODEX_EXPERIMENTAL` | Mark the provider as experimental in the registry/GUI (`1/true/yes/on`) | `1` (experimental)                            |
+| `CODEX_TRANSPORT` | Explicit transport: `responses` (default) or opt-in `subscription` | `responses` |
+| `CODEX_SUBSCRIPTION_ENDPOINT` | ChatGPT backend URL (undocumented; fixture/live validation required) | `https://chatgpt.com/backend-api/codex/responses` |
+| `CODEX_SUBSCRIPTION_ORIGINATOR` | Subscription `Originator` header | `openworker` |
+
+Subscription mode sends `store: false`, `Originator`, and (when supplied by the
+profile) `ChatGPT-Account-Id`. It also sends `OAI-Product-Sku: codex`, matching
+the public OpenAI Codex client source (`codex-rs/chatgpt/src/chatgpt_client.rs`,
+retrieved 2026-08-04). It is deliberately separate from public Responses mode
+and is not live-validated by this project; endpoint and originator are safe,
+replaceable defaults rather than claims about a documented contract.
+
+The public Codex login source also parses `https://api.openai.com/auth`
+claims including `chatgpt_account_id`, `chatgpt_plan_type`, and
+`chatgpt_user_id`; the local profile parser accepts these explicit claims as
+non-secret metadata while keeping entitlement/readiness dependent on a
+successful model transport request.
 
 `CODEX_API_BASE` and `CODEX_AUDIENCE` both influence the final Responses API
 URL: `CODEX_API_BASE` wins if set, otherwise the endpoint is
