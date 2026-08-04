@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   codexLogin,
+  codexManualCallback,
   codexLogout,
   getCodexStatus,
+  getSettings,
   getProviders,
   removeProvider,
   setProvider,
@@ -71,6 +73,24 @@ export function relTime(epoch?: number | null): string | null {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
+export async function pollCodexLogin(
+  getStatus: () => Promise<CodexStatus | null>,
+  isActive: () => boolean = () => true,
+  options: { maxPolls?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<CodexStatus | null> {
+  const maxPolls = options.maxPolls ?? 90;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let lastStatus: CodexStatus | null = null;
+
+  for (let poll = 1; poll <= maxPolls; poll += 1) {
+    if (!isActive()) return lastStatus;
+    lastStatus = await getStatus().catch(() => null);
+    if (lastStatus?.signed_in || lastStatus?.status === "expired") return lastStatus;
+    if (poll < maxPolls) await sleep(poll < 40 ? 500 : 2000);
+  }
+  return lastStatus;
+}
+
 export interface ProviderSetupState {
   providers: ProviderInfo[];
   ordered: ProviderInfo[];
@@ -101,7 +121,10 @@ export interface ProviderSetupState {
   // Codex OAuth state
   codexStatus: CodexStatus | null;
   checkingCodexStatus: boolean;
+  codexCallbackUrl: string;
+  setCodexCallbackUrl: (value: string) => void;
   handleCodexLogin: () => Promise<void>;
+  handleCodexManualCallback: (callbackUrl: string) => Promise<void>;
   handleCodexLogout: () => Promise<void>;
 }
 
@@ -125,12 +148,17 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   const mountedRef = useRef(true); // guards polling against stale ticks after unmount
   // Codex OAuth state
   const [codexStatus, setCodexStatus] = useState<CodexStatus | null>(null);
+  const [selectedModelReady, setSelectedModelReady] = useState(false);
   const [checkingCodexStatus, setCheckingCodexStatus] = useState(false);
+  const [codexCallbackUrl, setCodexCallbackUrl] = useState("");
 
-  const refreshProviders = () =>
-    getProviders()
-      .then(setProviders)
-      .catch(() => {});
+  const refreshProviders = useCallback(async () => {
+    const next = await getProviders().catch(() => null);
+    if (next) setProviders(next);
+    const settings = await Promise.resolve(getSettings?.()).catch(() => null);
+    setSelectedModelReady(Boolean(settings?.model_ready));
+  }, []);
+  const onSaved = opts?.onSaved;
   useEffect(() => {
     mountedRef.current = true;
     refreshProviders();
@@ -143,7 +171,7 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
       mountedRef.current = false;
       if (backTimer.current) window.clearTimeout(backTimer.current);
     };
-  }, []);
+  }, [refreshProviders]);
 
   const info = providers.find((p) => p.name === sel);
   const credentialed = !!info?.configured && !!info?.needs_key;
@@ -194,11 +222,16 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
         setVerify({ state: "error", msg: "Not signed in to ChatGPT/Codex OAuth." });
         return false;
       }
+      const settings = await getSettings().catch(() => null);
+      if (!settings?.model || !settings.model_ready) {
+        setVerify({ state: "error", msg: "Signed in, but the selected model is not verified yet." });
+        return false;
+      }
       setVerify({ state: "ok" });
       setDirty(false);
       setDrafts((d) => ({ ...d, [sel]: {} }));
       await refreshProviders();
-      opts?.onSaved?.();
+      onSaved?.();
       backTimer.current = window.setTimeout(() => {
         setDrafts((d) => ({ ...d, [sel]: {} }));
         setSel(null);
@@ -255,44 +288,49 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   const handleCodexLogin = useCallback(async () => {
     if (!sel) return;
     setVerify({ state: "testing" });
-    const loginRes = await codexLogin();
+    const loginRes = await codexLogin().catch(() => ({ ok: false }));
     if (!loginRes.ok) {
       setVerify({ state: "error", msg: "Login failed — could not open browser." });
       return;
     }
-    // Poll for status (up to ~2 min, same pattern as waitForCloudSignIn)
-    let polls = 0;
-    const tick = async (): Promise<void> => {
-      if (!mountedRef.current) return;
-      polls += 1;
-      const s = await getCodexStatus().catch(() => null);
-      if (s?.signed_in || s?.status === "expired") {
-        setCodexStatus(s);
-        setVerify({ state: "idle" });
-        await refreshProviders();
-        opts?.onSaved?.();
-        return;
-      }
-      if (polls >= 90) {
-        // Timed out — just update with whatever we got
-        setCodexStatus(s);
-        setVerify({ state: "idle" });
-        return;
-      }
-      await new Promise((r) => setTimeout(r, polls < 40 ? 500 : 2000));
-      if (!mountedRef.current) return;
-      return tick();
-    };
-    await tick();
-  }, [sel, refreshProviders, opts]);
+    const status = await pollCodexLogin(
+      getCodexStatus,
+      () => mountedRef.current,
+    );
+    if (!mountedRef.current) return;
+    setCodexStatus(status);
+    setVerify({ state: "idle" });
+    if (status?.signed_in || status?.status === "expired") {
+      await refreshProviders();
+      const settings = await getSettings().catch(() => null);
+      if (settings?.model && settings.model_ready) onSaved?.();
+    }
+  }, [sel, refreshProviders, onSaved]);
+
+  const handleCodexManualCallback = useCallback(async (callbackUrl: string) => {
+    if (!sel || !callbackUrl.trim()) return;
+    setVerify({ state: "testing" });
+    const result = await codexManualCallback(callbackUrl.trim()).catch(() => ({ ok: false, error: "unreachable" }));
+    if (!mountedRef.current) return;
+    if (!result.ok) {
+      setVerify({ state: "error", msg: result.error || "Callback could not be completed." });
+      return;
+    }
+    setCodexCallbackUrl("");
+    setCodexStatus(await getCodexStatus().catch(() => null));
+    setVerify({ state: "idle" });
+    await refreshProviders();
+    const settings = await getSettings().catch(() => null);
+    if (settings?.model && settings.model_ready) onSaved?.();
+  }, [sel, refreshProviders]);
 
   const handleCodexLogout = useCallback(async () => {
     if (!sel) return;
     await codexLogout().catch(() => {});
     setCodexStatus({ signed_in: false, status: "signed_out" });
     await refreshProviders();
-    opts?.onSaved?.();
-  }, [sel, refreshProviders, opts]);
+    onSaved?.();
+  }, [sel, refreshProviders, onSaved]);
 
   // Settings-only: forget the stored key; the card reverts to "Not set up".
   const removeKey = async () => {
@@ -333,9 +371,15 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
         );
       }
       if (codexStatus.signed_in) {
+        const readinessLabel = codexStatus.model_ready && selectedModelReady
+          ? "model transport verified"
+          : codexStatus.verified_models?.length
+            ? "model not verified"
+            : "no verified subscription model";
         return (
           <span className="block text-[11.5px] text-ok font-medium truncate">
-            ✓ Signed in{codexStatus.account ? <span className="text-muted font-normal"> as {codexStatus.account}</span> : ""}
+            ✓ Signed in · {readinessLabel}
+            {codexStatus.account ? <span className="text-muted font-normal"> as {codexStatus.account}</span> : ""}
           </span>
         );
       }
@@ -396,7 +440,10 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
     statusFor,
     codexStatus,
     checkingCodexStatus,
+    codexCallbackUrl,
+    setCodexCallbackUrl,
     handleCodexLogin,
+    handleCodexManualCallback,
     handleCodexLogout,
   };
 }
@@ -537,10 +584,18 @@ export function ProviderForm({
         <div className="mt-3 space-y-2">
           {ps.checkingCodexStatus ? <span className="text-[13px] text-faint">Checking status…</span> : (ps.codexStatus?.signed_in || ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed") ? (
             <>
-              <span className={`block text-[13px] font-medium ${ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed" ? "text-warn" : "text-ok"}`}>{ps.codexStatus?.status === "expired" ? "⚠ Signed in (expired) — will refresh on next use" : ps.codexStatus?.status === "refresh_failed" ? "⚠ Signed in (refresh failed) — sign in again" : <>✓ Signed in{ps.codexStatus.account ? <span className="text-muted font-normal"> as {ps.codexStatus.account}</span> : ""}</>}</span>
-              <button className="px-4 py-2 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong" onClick={() => void ps.handleCodexLogout()} data-testid={`${tp}-codex-signout`}>Sign out</button>
+               <span className={`block text-[13px] font-medium ${ps.codexStatus?.status === "expired" || ps.codexStatus?.status === "refresh_failed" ? "text-warn" : "text-ok"}`}>{ps.codexStatus?.status === "expired" ? "⚠ Signed in (expired) — will refresh on next use" : ps.codexStatus?.status === "refresh_failed" ? "⚠ Signed in (refresh failed) — sign in again" : <>✓ Signed in · {ps.codexStatus?.model_ready ? "model transport verified" : "model not verified"}{ps.codexStatus.account ? <span className="text-muted font-normal"> as {ps.codexStatus.account}</span> : ""}</>}</span>
+               {ps.codexStatus?.last_error_category ? <span className="block text-[12px] text-warn">Last transport error: {ps.codexStatus.last_error_category}</span> : null}
+               <button className="px-4 py-2 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-lineStrong" onClick={() => void ps.handleCodexLogout()} data-testid={`${tp}-codex-signout`}>Sign out</button>
             </>
-          ) : <button className="px-5 py-2.5 rounded-lg bg-accentSoft text-accent text-[13px] font-semibold disabled:opacity-40" onClick={() => void ps.handleCodexLogin()} disabled={ps.verify.state === "testing"} data-testid={`${tp}-codex-signin`}>{ps.verify.state === "testing" ? "Opening browser…" : "Sign in with OpenAI"}</button>}
+           ) : <>
+             <button className="px-5 py-2.5 rounded-lg bg-accentSoft text-accent text-[13px] font-semibold disabled:opacity-40" onClick={() => void ps.handleCodexLogin()} disabled={ps.verify.state === "testing"} data-testid={`${tp}-codex-signin`}>{ps.verify.state === "testing" ? "Opening browser…" : "Sign in with OpenAI"}</button>
+             <label className="block text-[11.5px] text-faint">Remote browser callback</label>
+             <div className="flex gap-2">
+               <input className="min-w-0 flex-1 px-3 py-2 rounded-lg border border-line text-[12px]" value={ps.codexCallbackUrl} onChange={(e) => ps.setCodexCallbackUrl(e.target.value)} placeholder="Paste loopback callback URL" data-testid={`${tp}-codex-callback-url`} />
+               <button className="px-3 py-2 rounded-lg border border-line text-[12px] font-medium text-ink disabled:opacity-40" onClick={() => void ps.handleCodexManualCallback(ps.codexCallbackUrl)} disabled={!ps.codexCallbackUrl.trim() || ps.verify.state === "testing"} data-testid={`${tp}-codex-callback-submit`}>Complete</button>
+             </div>
+           </>}
         </div>
       ) : (
         <>

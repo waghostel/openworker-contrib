@@ -1373,9 +1373,17 @@ export async function verifyProvider(
 
 export interface CodexStatus {
   signed_in: boolean;
-  status?: "signed_in" | "expired" | "refresh_failed" | "signed_out";
+  status?: "signed_in" | "signed_in_unverified" | "expired" | "refresh_failed" | "signed_out";
   account?: string;
   expires_at?: string;
+  model_ready?: boolean;
+  transport_status?: "verified" | "unverified" | "unavailable" | "entitlement_missing" | "transport_unavailable";
+  verified_model?: string;
+  verified_models?: string[];
+  credential_revision?: number;
+  transport_verified_at?: string;
+  last_error_category?: "invalid_token" | "entitlement" | "quota" | "unsupported_feature" | "incomplete" | "upstream";
+  last_error_at?: string;
 }
 
 /** GET /v1/providers/openai-codex/status — check Codex OAuth sign-in state. */
@@ -1387,6 +1395,16 @@ export async function getCodexStatus(): Promise<CodexStatus> {
 /** POST /v1/providers/openai-codex/login — open browser for Codex OAuth sign-in. */
 export async function codexLogin(): Promise<{ ok: boolean; authorize_url?: string }> {
   const res = await fetch(`${httpBase()}/v1/providers/openai-codex/login`, { method: "POST" });
+  return res.json();
+}
+
+/** Complete Codex OAuth from a loopback callback URL; tokens are never accepted here. */
+export async function codexManualCallback(callbackUrl: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await fetch(`${httpBase()}/v1/providers/openai-codex/callback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ callback_url: callbackUrl }),
+  });
   return res.json();
 }
 
